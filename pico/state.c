@@ -543,6 +543,9 @@ static int state_load(void *file)
         break;
       case CHUNK_PICO:
         CHECKED_READ_BUFF(PicoPicohw);
+        // X7: the saved pointer is only valid in the process that saved it
+        PicoPicohw.xpcm_ptr = PicoPicohw.xpcm_buffer +
+          (PicoPicohw.fifo_bytes < XPCM_BUFFER_SIZE ? PicoPicohw.fifo_bytes : XPCM_BUFFER_SIZE);
         break;
 
       case CHUNK_SMS:
