@@ -1015,6 +1015,14 @@ void PicoResetMS(void)
   Pico.ms.mapcnt = Pico.ms.mapper = 0;
   if (PicoIn.mapper)
     Pico.ms.mapper = PicoIn.mapper;
+  else if (Pico.romsize >= 0x8000 && !(PicoIn.AHW & (PAHW_SG|PAHW_SC))) {
+    // Codemasters carts have a header: a checksum at 0x7fe6 and 0x10000 minus
+    // it at 0x7fe8. Micro Machines 2 (GG) isn't recognised by its bank writes.
+    ck = Pico.rom[0x7fe6] | (Pico.rom[0x7fe7] << 8);
+    id = Pico.rom[0x7fe8] | (Pico.rom[0x7fe9] << 8);
+    if (ck && ck + id == 0x10000)
+      Pico.ms.mapper = PMS_MAP_CODEM;
+  }
   Pico.m.hardware |= PMS_HW_JAP; // default region Japan if no TMR header
   if (PicoIn.regionOverride > 2)
     Pico.m.hardware &= ~PMS_HW_JAP;
