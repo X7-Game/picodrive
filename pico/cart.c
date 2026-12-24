@@ -1166,6 +1166,8 @@ static void parse_carthw(const char *carthw_cfg, int *fill_sram,
         carthw_lk3_startup();
       else if (strcmp(p, "smw64_mapper") == 0)
         carthw_smw64_startup();
+      else if (strcmp(p, "quackshot_mapper") == 0)
+        carthw_quackshot_startup();
       else {
         elprintf(EL_STATUS, "carthw:%d: unsupported mapper: %s", line, p);
         skip_sect = 1;
