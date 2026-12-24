@@ -1338,12 +1338,18 @@ int PicoVideoSave(void *buf)
   int i;
 
   // FIFO stuff
-  memcpy(bp, &VdpFIFO, offsetof(struct VdpFIFO, fifo_maxslot));
-  bp += offsetof(struct VdpFIFO, fifo_maxslot);
+  memcpy(bp, &VdpFIFO, offsetof(struct VdpFIFO, fifo_slot));
+  bp += offsetof(struct VdpFIFO, fifo_slot);
 
   // SAT Cache
   for (i = 0; i < 80; i++, bp += sizeof(u32))
     memcpy(bp, VdpSATCache+2*i, sizeof(u32));
+
+  // X7: the scanline FIFO position comes last, older builds expect the SAT
+  // cache right behind the queue. 4 bytes, to tell it from the other layout.
+  memset(bp, 0, 4);
+  memcpy(bp, &VdpFIFO.fifo_slot, sizeof(VdpFIFO.fifo_slot));
+  bp += 4;
 
   return bp - (u8 *)buf;
 }
@@ -1365,7 +1371,11 @@ void PicoVideoLoad(void *buf, int len)
   if (len) {
     int i;
     int base = offsetof(struct VdpFIFO, fifo_slot);
-    if (len >= offsetof(struct VdpFIFO, fifo_maxslot) + 80*sizeof(u32)) {
+    if (len == base + 80*sizeof(u32) + 4) {
+      // X7: scanline FIFO position behind the SAT cache
+      memcpy(&vf->fifo_slot, buf + len - 4, sizeof(vf->fifo_slot));
+      len -= 4;
+    } else if (len >= offsetof(struct VdpFIFO, fifo_maxslot) + 80*sizeof(u32)) {
       // new: scanline FIFO position is part of the state too
       base = offsetof(struct VdpFIFO, fifo_maxslot);
     }

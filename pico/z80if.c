@@ -169,9 +169,14 @@ void z80_pack(void *data)
 {
   struct z80_state *s = data;
   memset(data, 0, Z80_STATE_SIZE);
-  // 'b': cz80 also stores AF' in A,F order. 'a' states (2022-05..2026-11) hold
-  // AF' in either order, depending on the EX AF,AF' parity since the last load.
+  // 'b': cz80 also stores AF' in A,F order. Its 'a' states hold AF' in F,A order:
+  // old cz80 kept F in the high byte, and EX AF,AF' swapped the whole words.
+  // X7: cz80 goes on writing 'a' states, so older builds can load them as well.
+#if defined(_USE_CZ80)
+  memcpy(s->magic, "Z80a", 4);
+#else
   memcpy(s->magic, "Z80b", 4);
+#endif
   s->cyc = Pico.t.z80c_cnt;
   s->busdelay = Pico.t.z80_busdelay;
 #if defined(_USE_DRZ80)
@@ -210,7 +215,7 @@ void z80_pack(void *data)
     s->m.b = zB;  s->m.c = zC;
     s->m.d = zD;  s->m.e = zE;
     s->m.h = zH;  s->m.l = zL;
-    s->a.a = zA2; s->a.f = zF2;
+    s->a.a = zF2; s->a.f = zA2; // 'a' order
     s->a.b = CZ80.BC2.B.H; s->a.c = CZ80.BC2.B.L;
     s->a.d = CZ80.DE2.B.H; s->a.e = CZ80.DE2.B.L;
     s->a.h = CZ80.HL2.B.H; s->a.l = CZ80.HL2.B.L;
@@ -291,7 +296,11 @@ int z80_unpack(const void *data)
     zB  = s->m.b; zC  = s->m.c;
     zD  = s->m.d; zE  = s->m.e;
     zH  = s->m.h; zL  = s->m.l;
-    zA2 = s->a.a; zF2 = s->a.f;
+    if (s->magic[3] < 'b') {
+      zF2 = s->a.a; zA2 = s->a.f;
+    } else {
+      zA2 = s->a.a; zF2 = s->a.f;
+    }
     CZ80.BC2.B.H = s->a.b; CZ80.BC2.B.L = s->a.c;
     CZ80.DE2.B.H = s->a.d; CZ80.DE2.B.L = s->a.e;
     CZ80.HL2.B.H = s->a.h; CZ80.HL2.B.L = s->a.l;
@@ -304,7 +313,7 @@ int z80_unpack(const void *data)
     Cz80_Set_Reg(&CZ80, CZ80_IFF2, s->iff2);
     zIM = s->im;
     Cz80_Set_Reg(&CZ80, CZ80_IRQ, s->irq_pending ?
-      (s->irq_level ? ASSERT_LINE : HOLD_LINE) : CLEAR_LINE);
+      (s->irq_level || s->magic[3] < 'b' ? ASSERT_LINE : HOLD_LINE) : CLEAR_LINE);
     Cz80_Set_IRQ(&CZ80, 0, Cz80_Get_Reg(&CZ80, CZ80_IRQ));
     // last, as set_irq arms the int and the halt restore overwrites Status;
     // the line test also arms states saved before irq_armed existed
