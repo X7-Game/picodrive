@@ -393,6 +393,7 @@ struct PicoMisc
 #define PMS_MAP_8KBRAM	9
 #define PMS_MAP_XOR	10
 #define PMS_MAP_32KBRAM	11
+#define PMS_MAP_93C46	12
 
 struct PicoMS
 {
@@ -409,7 +410,11 @@ struct PicoMS
   unsigned char vdp_scrlatch; // h scroll latch
   unsigned char vdp_spzlatch; // sprite zoom latch
   unsigned char vdp_statlatch; // status
-  unsigned char pad[0x3d];
+  unsigned char ee_ctl; // 93C46 EEPROM: lines and flags
+  unsigned char ee_cnt; // bits since the start bit
+  unsigned char ee_cmd; // command and address
+  unsigned char ee_shift[2]; // data word in transfer, low byte first
+  unsigned char pad[0x38];
 };
 
 // emu state and data for the asm code
