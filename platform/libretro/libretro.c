@@ -730,11 +730,8 @@ unsigned retro_api_version(void)
 
 static int has_4_pads;
 
-void retro_set_controller_port_device(unsigned port, unsigned device)
+static void set_port_device(unsigned port, unsigned device)
 {
-   if (port > 1)
-      return;
-
    if (port == 0)
       has_4_pads = (device == RETRO_DEVICE_MD_TEAM || device == RETRO_DEVICE_MD_4WAY);
    if (port == 1)
@@ -776,6 +773,48 @@ void retro_set_controller_port_device(unsigned port, unsigned device)
    default:
       PicoSetInputDevice(port, PICO_INPUT_PAD_3BTN);
       break;
+   }
+}
+
+/* The pad can be chosen as the port's device type or, as in older versions,
+ * with an option. The option's default "3 button pad" leaves it to the port. */
+#define PORT_BY_FRONTEND (~0u)
+static unsigned port_device[2] = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+static unsigned port_option[2] = { PORT_BY_FRONTEND, PORT_BY_FRONTEND };
+
+static void update_port(unsigned port)
+{
+   set_port_device(port, port_option[port] != PORT_BY_FRONTEND ?
+         port_option[port] : port_device[port]);
+}
+
+void retro_set_controller_port_device(unsigned port, unsigned device)
+{
+   if (port > 1)
+      return;
+
+   port_device[port] = device;
+   update_port(port);
+}
+
+static void update_port_option(unsigned port, const char *key)
+{
+   struct retro_variable var = { key, NULL };
+   unsigned device = PORT_BY_FRONTEND;
+
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+      if (strcmp(var.value, "6 button pad") == 0)
+         device = RETRO_DEVICE_MD_6BTN;
+      else if (port == 0 && strcmp(var.value, "team player") == 0)
+         device = RETRO_DEVICE_MD_TEAM;
+      else if (port == 0 && strcmp(var.value, "4way play") == 0)
+         device = RETRO_DEVICE_MD_4WAY;
+      else if (strcmp(var.value, "None") == 0)
+         device = RETRO_DEVICE_NONE;
+   }
+   if (device != port_option[port]) {
+      port_option[port] = device;
+      update_port(port);
    }
 }
 
@@ -1990,6 +2029,9 @@ static void update_variables(bool first_run)
    double new_sound_rate;
    unsigned short old_snd_filter;
    int32_t old_snd_filter_range;
+
+   update_port_option(0, "picodrive_input1");
+   update_port_option(1, "picodrive_input2");
 
    var.value = NULL;
    var.key = "picodrive_mouse_speed";

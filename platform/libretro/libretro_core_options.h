@@ -323,6 +323,38 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "60"
    },
    {
+      "picodrive_input1",
+      "Input Device 1",
+      NULL,
+      "Choose which type of controller is plugged into slot 1. '3 Button Pad' uses the device type set for the port in the controls menu, a 3 button pad unless changed there. Note that a multiplayer adaptor uses both slots.",
+      NULL,
+      "input",
+      {
+         { "3 button pad", "3 Button Pad" },
+         { "6 button pad", "6 Button Pad" },
+         { "team player", "Sega 4 Player Adaptor" },
+         { "4way play", "EA 4way Play Adaptor" },
+         { "None", NULL },
+         { NULL, NULL },
+      },
+      "3 button pad"
+   },
+   {
+      "picodrive_input2",
+      "Input Device 2",
+      NULL,
+      "Choose which type of controller is plugged into slot 2. This setting is ignored when a multiplayer adaptor is plugged into slot 1.",
+      NULL,
+      "input",
+      {
+         { "3 button pad", "3 Button Pad" },
+         { "6 button pad", "6 Button Pad" },
+         { "None", NULL },
+         { NULL, NULL },
+      },
+      "3 button pad"
+   },
+   {
       "picodrive_mouse_speed",
       "Mouse Speed",
       NULL,
