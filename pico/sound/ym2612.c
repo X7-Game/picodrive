@@ -1290,40 +1290,10 @@ static UINT32 update_lfo_phase(FM_SLOT *SLOT, UINT32 freqbase, UINT32 block_fnum
 		return SLOT->Incr;
 }
 
-static int chan_render(s32 *buffer, int length, int c, UINT32 flags) // flags: stereo, ?, disabled, ?, pan_r, pan_l
+/* precalculate phase modulation incr */
+static void chan_set_incr(int c)
 {
 	UINT32 freqbase = ym2612.OPN.ST.freqbase_ui;
-	crct.CH = &ym2612.CH[c];
-	crct.mem = crct.CH->mem_value;		/* one sample delay memory */
-	crct.lfo_cnt = ym2612.OPN.lfo_cnt;
-
-	flags &= 0x37;
-
-	if (crct.lfo_inc) {
-		flags |= 8;
-		flags |= crct.lfo_init_sft16;
-		flags |= crct.CH->AMmasks << 8;
-		if (crct.CH->ams == 8) // no ams
-		     flags &= ~0xf00;
-		else flags |= (crct.CH->ams&3)<<6;
-	}
-	flags |= (crct.CH->FB&0xf)<<12;				/* feedback shift */
-	crct.pack = flags;
-
-	crct.eg_cnt = ym2612.OPN.eg_cnt;			/* envelope generator counter */
-	crct.eg_timer = ym2612.OPN.eg_timer;
-
-	/* precalculate phase modulation incr */
-	crct.phase1 = crct.CH->SLOT[SLOT1].phase;
-	crct.phase2 = crct.CH->SLOT[SLOT2].phase;
-	crct.phase3 = crct.CH->SLOT[SLOT3].phase;
-	crct.phase4 = crct.CH->SLOT[SLOT4].phase;
-
-	crct.op1_out = crct.CH->op1_out;
-	crct.algo = crct.CH->ALGO & 7;
-	crct.algo |= crct.CH->upd_cnt << 4;
-	if (ym2612.OPN.ST.flags & ST_DAC)
-		crct.algo |= 0x80;
 
 	if (crct.CH->pms) {
 		UINT32 block_fnum = crct.CH->block_fnum, kcode = crct.CH->kcode;
@@ -1348,7 +1318,114 @@ static int chan_render(s32 *buffer, int length, int c, UINT32 flags) // flags: s
 		crct.incr3 = crct.CH->SLOT[SLOT3].Incr;
 		crct.incr4 = crct.CH->SLOT[SLOT4].Incr;
 	}
+}
 
+/* Several pieces of sound may be rendered at once if the writes between them
+ * didn't change anything. The result still depends on where they start, there
+ * - the phase modulation follows the LFO, and
+ * - all channels go on with the envelope counter of the last active channel,
+ *   but not all of them count at the same time.
+ * This is the list of these starts. */
+#define MAX_CUTS 64
+static struct {
+	int n;
+	UINT16 pos[MAX_CUTS];		/* in samples */
+	UINT16 ticks[MAX_CUTS];		/* timer overflows up to there */
+	UINT16 eg_cnt[MAX_CUTS];	/* envelope counter of the last channel, */
+	UINT8  eg_steps[MAX_CUTS][2];	/* and how often it has counted */
+	UINT8  pm[MAX_CUTS];		/* LFO PM step */
+} cuts;
+
+/* envelope counter steps of a channel for a number of timer overflows */
+static INLINE UINT32 eg_steps(UINT32 upd_cnt, UINT32 ticks)
+{
+	upd_cnt &= 3;
+	return (ticks + 3 - upd_cnt - !upd_cnt) / 3;
+}
+
+static void chan_render_prep_cuts(void)
+{
+	const UINT32 mask = ym2612.slot_mask, lfo_cnt = ym2612.OPN.lfo_cnt;
+	const UINT32 lfo_inc = ym2612.OPN.lfo_inc;
+	int last = 5, i;
+
+	while (last > 0 && !(mask & (0xf << (last*4))))
+		last--;
+
+	for (i = 0; i < cuts.n; i++) {
+		const UINT32 ticks = (ym2612.OPN.eg_timer + cuts.pos[i] * ym2612.OPN.eg_timer_add) >> EG_SH;
+		const UINT32 steps = eg_steps(ym2612.CH[last].upd_cnt, ticks);
+		const UINT32 eg_cnt = ym2612.OPN.eg_cnt + steps;
+		const UINT32 lfo = lfo_cnt + cuts.pos[i] * lfo_inc;
+
+		cuts.ticks[i] = ticks;
+		*(UINT16 *)cuts.eg_steps[i] = steps;
+		cuts.eg_cnt[i] = eg_cnt < 4096 ? eg_cnt : eg_cnt - 4095;
+		cuts.pm[i] = (lfo ^ lfo_cnt) >> (LFO_SH+2) ? (lfo >> (LFO_SH+2)) & 31 : ym2612.OPN.lfo_ampm & 0xff;
+	}
+}
+
+static int chan_render(s32 *buffer, int length, int c, UINT32 flags) // flags: stereo, ?, disabled, ?, pan_r, pan_l
+{
+	crct.CH = &ym2612.CH[c];
+	crct.mem = crct.CH->mem_value;		/* one sample delay memory */
+	crct.lfo_cnt = ym2612.OPN.lfo_cnt;
+
+	flags &= 0x37;
+
+	if (crct.lfo_inc) {
+		flags |= 8;
+		flags |= crct.lfo_init_sft16;
+		flags |= crct.CH->AMmasks << 8;
+		if (crct.CH->ams == 8) // no ams
+		     flags &= ~0xf00;
+		else flags |= (crct.CH->ams&3)<<6;
+	}
+	flags |= (crct.CH->FB&0xf)<<12;				/* feedback shift */
+	crct.pack = flags;
+
+	crct.eg_cnt = ym2612.OPN.eg_cnt;			/* envelope generator counter */
+	crct.eg_timer = ym2612.OPN.eg_timer;
+
+	crct.phase1 = crct.CH->SLOT[SLOT1].phase;
+	crct.phase2 = crct.CH->SLOT[SLOT2].phase;
+	crct.phase3 = crct.CH->SLOT[SLOT3].phase;
+	crct.phase4 = crct.CH->SLOT[SLOT4].phase;
+
+	crct.op1_out = crct.CH->op1_out;
+	crct.algo = crct.CH->ALGO & 7;
+	crct.algo |= crct.CH->upd_cnt << 4;
+	if (ym2612.OPN.ST.flags & ST_DAC)
+		crct.algo |= 0x80;
+
+	chan_set_incr(c);
+
+	if (cuts.n) {
+		/* only stop at those that make a difference for this channel */
+		const int pm_on = crct.lfo_inc && crct.CH->pms;
+		const UINT32 upd_cnt = crct.CH->upd_cnt;
+		UINT32 pm = (crct.pack >> 16) & 0xff;
+		int i, ahead = 0, done = 0;
+
+		for (i = 0; i < cuts.n; i++) {
+			int a = eg_steps(upd_cnt, cuts.ticks[i]) - *(UINT16 *)cuts.eg_steps[i];
+
+			if (a == ahead && (!pm_on || cuts.pm[i] == pm))
+				continue;
+			chan_render_loop(&crct, buffer, cuts.pos[i] - done);
+			buffer += (cuts.pos[i] - done) << (crct.pack & 1);
+			done = cuts.pos[i];
+
+			ahead = a;
+			crct.eg_cnt = cuts.eg_cnt[i];
+			if (pm_on && cuts.pm[i] != pm) {
+				pm = cuts.pm[i];
+				crct.pack = (crct.pack & ~0xff0000) | pm << 16;
+				chan_set_incr(c);
+			}
+		}
+		length -= done;
+	}
 	chan_render_loop(&crct, buffer, length);
 
 	crct.CH->op1_out = crct.op1_out;
@@ -1822,6 +1899,10 @@ int YM2612UpdateOne_(s32 *buffer, int length, int stereo, int is_buf_empty)
 	/* mix to 32bit dest */
 	// flags: stereo, ssg_enabled, disabled, _, pan_r, pan_l
 	chan_render_prep();
+	while (cuts.n && cuts.pos[cuts.n-1] >= length)
+		cuts.n--;
+	if (cuts.n)
+		chan_render_prep_cuts();
 #define	BIT_IF(v,b,c)	{ v &= ~(1<<(b)); if (c) v |= 1<<(b); }
 	BIT_IF(flags, 1, (ym2612.ssg_mask & 0x00000f) && (ym2612.OPN.ST.flags & 1));
 	if (ym2612.slot_mask & 0x00000f) active_chs |= chan_render(buffer, length, 0, flags|((pan&0x003)<<4)) << 0;
@@ -1838,6 +1919,7 @@ int YM2612UpdateOne_(s32 *buffer, int length, int stereo, int is_buf_empty)
 	if (ym2612.slot_mask & 0xf00000) active_chs |= chan_render(buffer, length, 5, flags|((pan&0xc00)>>6)|(!!ym2612.dacen<<2)) << 5;
 #undef	BIT_IF
 	chan_render_finish(buffer, length, active_chs);
+	cuts.n = 0;
 
 	return active_chs; // 1 if buffer updated
 }
@@ -2008,6 +2090,137 @@ int YM2612Write_(unsigned int a, unsigned int v)
 	}
 
 	return ret;
+}
+
+/* Does a write to this register that doesn't concern the sound generated up to
+ * now, i.e. a write to a latch, or one that doesn't change anything. Returns 0
+ * if it isn't one. The registers 0x24-0x2b must have been handled already. */
+int YM2612WriteNoSync(unsigned int addr, unsigned int v)
+{
+	int c = OPN_CHAN(addr), s = OPN_SLOT(addr);
+	const FM_SLOT *SLOT;
+	const FM_CH *CH;
+
+	if (addr == 0x28) {	/* key on / off */
+		c = v & 0x03;
+		if (c == 3) return 1;
+		if (v & 0x04) c += 3;
+		SLOT = ym2612.CH[c].SLOT;
+		return SLOT[SLOT1].key == ((v >> 4) & 1) && SLOT[SLOT2].key == ((v >> 5) & 1) &&
+		       SLOT[SLOT3].key == ((v >> 6) & 1) && SLOT[SLOT4].key == ((v >> 7) & 1);
+	}
+	if (addr == 0x22)	/* LFO; switching it off resets it */
+		return (v & 0x08) && ym2612.OPN.lfo_inc == ym2612.OPN.lfo_freq[v&7];
+	if ((addr & 0xff) < 0x30)
+		return 0;
+	if (c == 3) return 1;	/* 0xX3,0xX7,0xXB,0xXF */
+
+	if (addr & 0x100) c += 3;
+	CH = &ym2612.CH[c];
+	SLOT = &CH->SLOT[s];
+
+	switch (addr & 0xf0) {
+	case 0x30:	/* DET , MUL */
+		return SLOT->mul == ((v&0x0f)? (v&0x0f)*2 : 1) && SLOT->detune == ((v>>4)&7);
+	case 0x40:	/* TL */
+		return SLOT->tl == (v&0x7f)<<(ENV_BITS-7);
+	case 0x50:	/* KS, AR */
+		return SLOT->ar == ((v&0x1f) ? 32 + ((v&0x1f)<<1) : 0) && SLOT->KSR == 3-(v>>6);
+	case 0x60:	/* bit7 = AM ENABLE, DR */
+		return SLOT->d1r == ((v&0x1f) ? 32 + ((v&0x1f)<<1) : 0) && ((CH->AMmasks >> s) & 1) == v>>7;
+	case 0x70:	/*     SR */
+		return SLOT->d2r == ((v&0x1f) ? 32 + ((v&0x1f)<<1) : 0);
+	case 0x80:	/* SL, RR */
+		return SLOT->rr == 34 + ((v&0x0f)<<2) && SLOT->sl == sl_table[v>>4] &&
+		       !(SLOT->state == EG_DEC && SLOT->volume >= (INT32)SLOT->sl);
+	case 0x90:	/* SSG-EG */
+		return SLOT->ssg == ((v&0x0f) ^ SLOT->ssgn) &&
+		       ((ym2612.ssg_mask >> (s + c*4)) & 1) == ((v>>3) & 1);
+	case 0xa0:
+		switch (s) {
+		case 0:		/* 0xa0-0xa2 : FNUM1 */
+			return CH->block_fnum == ((UINT32)(ym2612.OPN.ST.fn_h & 0x3f) << 8 | v);
+		case 2:		/* 0xa8-0xaa : 3CH FNUM1 */
+			return c >= 3 || ym2612.OPN.SL3.block_fnum[c] == ((UINT32)(ym2612.OPN.SL3.fn_h & 0x3f) << 8 | v);
+		case 1:		/* 0xa4-0xa6 : FNUM2,BLK, used when FNUM1 is written */
+			ym2612.OPN.ST.fn_h = v & 0x3f;
+			return 1;
+		default:	/* 0xac-0xae : 3CH FNUM2,BLK */
+			if (c < 3)
+				ym2612.OPN.SL3.fn_h = v & 0x3f;
+			return 1;
+		}
+	case 0xb0:
+		switch (s) {
+		case 0:		/* 0xb0-0xb2 : FB,ALGO */
+			return CH->ALGO == (v&7) && CH->FB == ((v&0x38) ? ((v>>3)&7)+6 : 0);
+		case 1:		/* 0xb4-0xb6 : L , R , AMS , PMS */
+			return CH->pms == (v & 7) * 32 && CH->ams == lfo_ams_depth_shift[(v>>4) & 3] &&
+			       ((ym2612.OPN.pan >> (c<<1)) & 3) == v>>6;
+		}
+		return 1;
+	}
+	return 1;
+}
+
+/* Start a sequence of pieces of sound that the next YM2612UpdateOne() renders
+ * at once. Returns the maximum length in samples: all channels have to stay
+ * active, as they aren't updated anymore after they ran out. */
+int YM2612SkipStart(void)
+{
+	const UINT32 mask = ym2612.slot_mask;
+	UINT32 off = 2048; /* envelope counter steps */
+	int c, s;
+
+	cuts.n = 0;
+	/* the LFO output is updated by the first 5 channels */
+	if (ym2612.OPN.lfo_inc && mask && !(mask & 0x0fffff))
+		return 0;
+	refresh_all_channels(); /* as YM2612UpdateOne() would do */
+
+	for (c = 0; c < 6; c++) {
+		UINT32 steps = 0;
+
+		if (!(mask & (0xf << (c*4))))
+			continue;
+		for (s = 0; s < 4; s++) {
+			const FM_SLOT *SLOT = &ym2612.CH[c].SLOT[s];
+			UINT32 n;
+
+			if (SLOT->state > EG_REL) {
+				steps = off;
+				break;
+			}
+			if (SLOT->state == EG_OFF || (SLOT->ssg & 0x08) || SLOT->volume >= MAX_ATT_INDEX)
+				continue;
+			/* the volume falls by up to 8 per step, or by up to 1
+			 * per 2^n steps, or half of it as steps may be repeated
+			 * where the channels don't count at the same time */
+			n = SLOT->eg_pack_rr >> 24;
+			if (n)
+				n = (UINT32)(MAX_ATT_INDEX-1 - SLOT->volume) << (n-1);
+			else
+				n = (MAX_ATT_INDEX-1 - SLOT->volume) / 8;
+			if (n > steps)
+				steps = n;
+		}
+		if (steps < off)
+			off = steps;
+	}
+	if (off < 3)
+		return 0;
+	return (3*(off-2) << EG_SH) / ym2612.OPN.eg_timer_add;
+}
+
+/* Another piece starts at this sample. Returns 0 if there is no room for it. */
+int YM2612SkipAt(int pos)
+{
+	if (cuts.n && cuts.pos[cuts.n-1] == pos)
+		return 1;
+	if (cuts.n == MAX_CUTS)
+		return 0;
+	cuts.pos[cuts.n++] = pos;
+	return 1;
 }
 
 #if 0

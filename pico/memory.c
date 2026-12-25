@@ -892,6 +892,7 @@ void NOINLINE ctl_write_z80reset(u32 d)
         pprof_end_sub(m68k);
       }
       Pico.t.z80_busdelay &= 0xff; // also resets bus request
+      PsndFlushFM();
       YM2612ResetChip();
       timers_reset();
     }
@@ -1580,6 +1581,8 @@ static int ym2612_write_local(u32 a, u32 d, int is_from_z80)
           return 0;
         }
         case 0x2b: { /* DAC Sel  (YM2612) */
+          if ((ym2612.dacen ^ d) & 0x80)
+            PsndFlushFM();
           ym2612.dacen = d & 0x80;
 #ifdef __GP2X__
           if (PicoIn.opt & POPT_EXT_FM) YM2612Write_940(a, d, get_scanline(is_from_z80));
@@ -1594,6 +1597,10 @@ static int ym2612_write_local(u32 a, u32 d, int is_from_z80)
   if (PicoIn.opt & POPT_EXT_FM)
     return YM2612Write_940(a, d, get_scanline(is_from_z80));
 #endif
+  if (YM2612WriteNoSync(addr, d & 0xff)) {
+    PsndSkipFM(cycles);
+    return 0;
+  }
   PsndDoFM(cycles);
   return YM2612Write_(a, d);
 }
@@ -1692,6 +1699,8 @@ int ym2612_pack_timers(void *buf, size_t size)
 void ym2612_pack_state_old(void)
 {
   int tat, tbt, busy;
+
+  PsndFlushFM();
 
   ym2612_pack_timer_vals(&tat, &tbt, &busy);
   YM2612PicoStateSave2(tat >> (YM_TMSHIFT-16), tbt >> (YM_TMSHIFT-16), busy);

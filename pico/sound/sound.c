@@ -156,6 +156,8 @@ void PsndRerate(int preserve_state)
   int state_size = 4096;
   int ym2612_on_940 = 0;
 
+  PsndFlushFM();
+
 #ifdef __GP2X__
   /* if the option was turned off, take the chip back before reinit */
   if (!(PicoIn.opt & POPT_EXT_FM))
@@ -391,31 +393,81 @@ PICO_INTERNAL void PsndDoSMSFM(int cyc_to)
   }
 }
 
-PICO_INTERNAL void PsndDoFM(int cyc_to)
+// A write to the YM2612 ends a piece of FM sound, but some games write the same
+// values over and over, e.g. Mortal Kombat II 300 times per frame. These writes
+// are only noted down here, and the piece goes on, see YM2612SkipStart().
+static struct {
+  int active;
+  unsigned int pos; // Q20 position of the last write
+  int max_len;      // max. samples from the start of the piece to its end
+} fm_skip;
+
+// Q20 position to samples
+#define FM_SAMPLES(pos) ((int)(((pos)+0x80000) >> 20))
+
+static void PsndFMTo(unsigned int to)
 {
+  int stereo = !!(PicoIn.opt & POPT_EN_STEREO);
   int pos, len;
-  int stereo = 0;
 
-  // nothing to do if sound is off
-  if (!PicoIn.sndOut) return;
-
-  // Q20, number of samples since last call
-  len = (cyc_to * Pico.snd.clkz_mult) - Pico.snd.fm_pos;
+  if (fm_skip.active) {
+    // too long, or going back in time?
+    fm_skip.active = 0;
+    if (FM_SAMPLES(to) - FM_SAMPLES(Pico.snd.fm_pos) > fm_skip.max_len ||
+        FM_SAMPLES(to) < FM_SAMPLES(fm_skip.pos))
+      PsndFMTo(fm_skip.pos);
+  }
 
   // update position and calculate buffer offset and length
-  pos = (Pico.snd.fm_pos+0x80000) >> 20;
-  Pico.snd.fm_pos += len;
-  len = ((Pico.snd.fm_pos+0x80000) >> 20) - pos;
+  pos = FM_SAMPLES(Pico.snd.fm_pos);
+  Pico.snd.fm_pos = to;
+  len = FM_SAMPLES(to) - pos;
   if (len <= 0)
     return;
 
   // fill buffer
-  if (PicoIn.opt & POPT_EN_STEREO) {
-    stereo = 1;
-    pos <<= 1;
-  }
   if (PicoIn.opt & POPT_EN_FM)
-    PsndFMUpdate(PsndBuffer + pos, len, stereo, 1);
+    PsndFMUpdate(PsndBuffer + (pos << stereo), len, stereo, 1);
+}
+
+PICO_INTERNAL void PsndDoFM(int cyc_to)
+{
+  // nothing to do if sound is off
+  if (!PicoIn.sndOut) return;
+
+  PsndFMTo(cyc_to * Pico.snd.clkz_mult);
+}
+
+// like PsndDoFM, for a write which doesn't change anything
+PICO_INTERNAL void PsndSkipFM(int cyc_to)
+{
+  unsigned int to = cyc_to * Pico.snd.clkz_mult;
+  int len = FM_SAMPLES(to) - FM_SAMPLES(Pico.snd.fm_pos);
+
+  if (!PicoIn.sndOut) return;
+
+  if (len > 0 && PsndFMUpdate == YM2612UpdateONE && (PicoIn.opt & POPT_EN_FM)) {
+    if (!fm_skip.active) {
+      fm_skip.max_len = YM2612SkipStart();
+      fm_skip.pos = Pico.snd.fm_pos;
+    }
+    if (len <= fm_skip.max_len && FM_SAMPLES(to) >= FM_SAMPLES(fm_skip.pos) &&
+        YM2612SkipAt(len)) {
+      fm_skip.active = 1;
+      fm_skip.pos = to;
+      return;
+    }
+  }
+  PsndFMTo(to);
+}
+
+// render the FM sound up to the last write
+PICO_INTERNAL void PsndFlushFM(void)
+{
+  if (fm_skip.active) {
+    fm_skip.active = 0;
+    PsndFMTo(fm_skip.pos);
+  }
 }
 
 PICO_INTERNAL void PsndDoPCM(int cyc_to)
@@ -518,6 +570,8 @@ PICO_INTERNAL void PsndClear(void)
   int len = Pico.snd.len;
   if (Pico.snd.len_e_add) len++;
 
+  PsndFlushFM();
+
   // drop pos remainder to avoid rounding errors (not entirely correct though)
   Pico.snd.dac_pos = Pico.snd.fm_pos = Pico.snd.psg_pos = Pico.snd.ym2413_pos = Pico.snd.pcm_pos = 0;
   if (!PicoIn.sndOut) return;
@@ -585,6 +639,11 @@ static int PsndRender(int offset, int length)
   }
 
   // Add in parts of the FM buffer not yet done
+  if (fm_skip.active && (length-fmlen > fm_skip.max_len || length < FM_SAMPLES(fm_skip.pos))) {
+    PsndFlushFM();
+    fmlen = FM_SAMPLES(Pico.snd.fm_pos);
+  }
+  fm_skip.active = 0;
   if (length-fmlen > 0 && PicoIn.sndOut) {
     s32 *fmbuf = buf32 + ((fmlen-offset) << stereo);
     Pico.snd.fm_pos += (length-fmlen) << 20;

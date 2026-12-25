@@ -277,6 +277,7 @@ static int state_save(void *file)
       CHECKED_WRITE(CHUNK_FM, 0x200+4, ym_regs);
 #else
       // write fm state first since timer load needs OPN.ST.mode
+      PsndFlushFM();
       len = YM2612PicoStateSave3(buf2, CHUNK_LIMIT_W);
       CHECKED_WRITE(CHUNK_FMv3, len, buf2);
       len = ym2612_pack_timers(buf2, CHUNK_LIMIT_W);
@@ -460,6 +461,8 @@ static int state_load(void *file)
   memset(buff_m68k, 0, sizeof(buff_m68k));
   memset(buff_s68k, 0, sizeof(buff_s68k));
   memset(buff_z80, 0, sizeof(buff_z80));
+
+  PsndFlushFM();
 
   buf = malloc(CHUNK_LIMIT_R);
   if (buf == NULL)

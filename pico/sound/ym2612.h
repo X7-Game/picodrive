@@ -177,6 +177,9 @@ void YM2612ResetChip_(void);
 int  YM2612UpdateOne_(s32 *buffer, int length, int stereo, int is_buf_empty);
 
 int  YM2612Write_(unsigned int a, unsigned int v);
+int  YM2612WriteNoSync(unsigned int addr, unsigned int v);
+int  YM2612SkipStart(void);
+int  YM2612SkipAt(int pos);
 //unsigned char YM2612Read_(void);
 
 int  YM2612PicoTick_(int n);
