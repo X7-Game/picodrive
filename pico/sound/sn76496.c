@@ -131,9 +131,45 @@ void SN76496Update(short *buffer, int length, int stereo)
 {
 	int i;
 	struct SN76496 *R = &ono_sn;
+	int tones[3], ntones = 0;
+
+	if (length <= 0)
+		return;
+
+	/* the volumes don't change in here: a silent tone stays at 0 */
+	for (i = 0;i < 3;i++)
+	{
+		if (R->Volume[i]) tones[ntones++] = i;
+		else R->Count[i] = R->Output[i] = 0;
+	}
+
+	if (ntones == 0 && R->Volume[3] == 0)
+	{
+		/* all silent, but the noise generator goes on */
+		int count = R->Count[3], period = R->Period[3], fb = R->NoiseFB;
+		unsigned int rng = R->RNG;
+		int out = R->Output[3];
+
+		for (;length > 0;length--)
+		{
+			count -= (count < STEP ? count : STEP);
+			if (count <= 0)
+			{
+				out = rng & 1;
+				rng >>= 1;
+				if (out) rng ^= fb;
+				count += period;
+			}
+		}
+		R->Count[3] = count;
+		R->Output[3] = out;
+		R->RNG = rng;
+		return;
+	}
 
 	while (length > 0)
 	{
+		int n;
 		int vol[4];
 		int left;
 
@@ -142,8 +178,9 @@ void SN76496Update(short *buffer, int length, int stereo)
 		/* in the 1 position during the sample period. */
 		vol[0] = vol[1] = vol[2] = vol[3] = 0;
 
-		for (i = 0;i < 3;i++)
+		for (n = 0;n < ntones;n++)
 		{
+			i = tones[n];
 			if (R->Output[i]) vol[i] += R->Count[i];
 			R->Count[i] -= STEP;
 			/* Period[i] is the half period of the square wave. Here, in each */
@@ -154,7 +191,7 @@ void SN76496Update(short *buffer, int length, int stereo)
 			/* If we exit the loop in the middle, Output[i] has to be inverted */
 			/* and vol[i] incremented only if the exit status of the square */
 			/* wave is 1. */
-			if (R->Count[i] < -2*R->Period[i] || R->Volume[i] == 0) {
+			if (R->Count[i] < -2*R->Period[i]) {
 				/* Cut off anything above the Nyquist frequency. */
 				/* It will only create aliasing anyway. This is actually an */
 				/* ideal lowpass filter with Nyquist corner frequency. */

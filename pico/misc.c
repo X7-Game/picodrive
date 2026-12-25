@@ -23,9 +23,13 @@ PICO_INTERNAL_ASM void memset32(void *dest_in, int c, int count)
 {
 	int *dest = dest_in;
 
-	for (; count >= 8; count -= 8, dest += 8)
+	for (; count >= 8 && ((uintptr_t)dest & 31); count--)
+		*dest++ = c;
+	for (; count >= 8; count -= 8, dest += 8) {
+		PREPARE32(dest);
 		dest[0] = dest[1] = dest[2] = dest[3] =
 		dest[4] = dest[5] = dest[6] = dest[7] = c;
+	}
 
 	switch (count) {
 		case 7: *dest++ = c;
