@@ -6,7 +6,7 @@ for the R36SX handheld (MIPS 74Kc at 900 MHz, one core). It is
 [libretro/picodrive](https://github.com/libretro/picodrive) together with the
 newest changes of the author's repository,
 [irixxxx/picodrive](https://github.com/irixxxx/picodrive) at `ea492cc`, and
-32X games run about 1.6 times as fast on that CPU. Games run the same as
+32X games run about 1.5 times as fast on that CPU. Games run the same as
 before, and save states keep their format.
 
 The original's readme is [below](#the-originals-readme).
@@ -14,30 +14,35 @@ The original's readme is [below](#the-originals-readme).
 ## Speed
 
 Frames per second with no frame limit, every frame drawn, and nothing going to
-the screen or the speaker. Slow parts of the games, 600 frames each, measured
-on the R36SX. "Original" is libretro/picodrive at `1890c29`. The option is
-`picodrive_pwm_irq_opt`, see below.
+the screen or the speaker, measured on the R36SX. A script played into each of
+the 33 32X games. The table has the place in each game where the original was
+slowest, 600 frames with the buttons moving, for the 15 slowest games.
+"Original" is libretro/picodrive at `1890c29`. The option is
+`picodrive_pwm_irq_opt`, see below. The same scene can differ by up to 4% from
+one measurement to the next.
 
 | Game | Original | Fork | | With the option | |
 |---|---|---|---|---|---|
-| Kolibri | 43 | 76 | +75% | 93 | +115% |
-| Star Wars Arcade | 43 | 59 | +35% | 66 | +53% |
-| After Burner Complete | 48 | 65 | +36% | 64 | +34% |
-| Darxide | 52 | 83 | +59% | 83 | +59% |
-| Primal Rage | 56 | 98 | +73% | 98 | +74% |
-| Mortal Kombat II | 57 | 101 | +76% | 115 | +100% |
-| Virtua Fighter | 58 | 78 | +35% | 75 | +30% |
-| Virtua Racing Deluxe | 64 | 92 | +44% | 90 | +41% |
-| Motocross Championship | 64 | 117 | +84% | 116 | +83% |
-| Spider-Man - Web of Fire | 64 | 101 | +59% | 106 | +66% |
-| Knuckles' Chaotix | 65 | 92 | +42% | 97 | +50% |
-| Space Harrier | 68 | 97 | +43% | 97 | +43% |
-| WWF WrestleMania | 75 | 107 | +42% | 108 | +43% |
-| NBA Jam TE | 77 | 116 | +51% | 117 | +51% |
-| T-MEK | 78 | 121 | +54% | 126 | +61% |
-| RBI Baseball '95 | 87 | 283 | +225% | 283 | +225% |
-| Doom | 99 | 172 | +74% | 170 | +72% |
-| **Average** | | | **+61%** | | **+66%** |
+| Star Wars Arcade | 43 | 59 | +37% | 66 | +52% |
+| After Burner Complete | 44 | 60 | +37% | 58 | +33% |
+| Kolibri | 52 | 84 | +62% | 100 | +93% |
+| Darxide | 52 | 80 | +52% | 80 | +53% |
+| Metal Head | 54 | 73 | +37% | 74 | +38% |
+| Mortal Kombat II | 54 | 97 | +80% | 110 | +104% |
+| Virtua Fighter | 56 | 77 | +39% | 78 | +40% |
+| Primal Rage | 56 | 97 | +74% | 99 | +76% |
+| Spider-Man - Web of Fire | 56 | 78 | +39% | 81 | +44% |
+| Space Harrier | 62 | 96 | +56% | 96 | +56% |
+| Motocross Championship | 62 | 111 | +79% | 108 | +75% |
+| WWF WrestleMania | 64 | 108 | +67% | 107 | +67% |
+| RBI Baseball '95 | 65 | 152 | +134% | 152 | +134% |
+| Virtua Racing Deluxe | 66 | 93 | +41% | 94 | +42% |
+| Knuckles' Chaotix | 68 | 102 | +50% | 105 | +55% |
+| **Average of all 33 games** | | | **+54%** | | **+56%** |
+
+In RetroArch with sound, seven of the nine slowest games now run at full speed
+and draw over 99% of their pictures. Star Wars Arcade and After Burner Complete
+come to 57 and 58 frames per second there and still need some frame skip.
 
 ## What is different
 
@@ -62,9 +67,11 @@ on the R36SX. "Original" is libretro/picodrive at `1890c29`. The option is
   milliseconds earlier or later in 11 of them, and was the same otherwise.
 * **Save states** have the format of libretro/picodrive at `1890c29`, in both
   directions. States of Sega Pico games no longer crash after a restart.
-* **Fixed:** 68000 sums of 64 bits lost a carry. QuackShot (World) (Rev A)
-  starts, and on the Game Gear Micro Machines 2, The Majors Pro Baseball, World
-  Series Baseball (Rev A) and World Series Baseball '95.
+* **Fixed:** BC Racers froze during a race in 5 of 15 test runs with the
+  original, and in none of 45 with the fork. 68000 sums of 64 bits lost a
+  carry. QuackShot (World) (Rev A) starts, and on the Game Gear Micro Machines
+  2, The Majors Pro Baseball, World Series Baseball (Rev A) and World Series
+  Baseball '95.
 
 Pictures, sound and memory were compared bit by bit with the version before
 the speedups, in 335 games of all systems but the Sega CD. That was only tried
