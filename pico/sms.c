@@ -23,9 +23,6 @@
 extern void YM2413_regWrite(unsigned reg);
 extern void YM2413_dataWrite(unsigned data);
 
-extern unsigned sprites_status; // TODO put in some hdr file!
-extern int sprites_zoom, xscroll;
-
 static unsigned char vdp_data_read(void)
 {
   struct PicoVideo *pv = &Pico.video;
@@ -111,18 +108,18 @@ static NOINLINE void vdp_reg_write(struct PicoVideo *pv, u8 a, u8 d)
     elprintf(EL_INTS, "hint %d", l);
     z80_int_assert(l);
     if (z80_cyclesDone() - Pico.t.z80c_line_start < 228 - (int)(10*1.5)+2)
-      sprites_zoom = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
+      Pico.ms.vdp_spzlatch = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
     break;
   case 1: // mode control 2
     l = pv->pending_ints & (d >> 5) & 1;
     elprintf(EL_INTS, "vint %d", l);
     z80_int_assert(l);
     if (z80_cyclesDone() - Pico.t.z80c_line_start < 228 - (int)(10*1.5)+2)
-      sprites_zoom = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
+      Pico.ms.vdp_spzlatch = (pv->reg[1] & 0x3) | (pv->reg[0] & 0x8);
     break;
   case 8: // horizontal scroll
     if (z80_cyclesDone() - Pico.t.z80c_line_start < 228 - (int)(2*1.5)+2)
-      xscroll = d;
+      Pico.ms.vdp_scrlatch = d;
     break;
   }
 }
@@ -390,7 +387,7 @@ static void tape_write(int cycle, int data)
       if (pt->poll_cycles >= pt->cycles_sample*17/16) pt->bitsample = ' ';
 
       if (pt->poll_cycles < OSC_NTSC/15*2) {
-        samples = ((u64)pt->poll_cycles * pt->cycles_mult + 0x80000000LL) >> 32;
+        samples = SHR_ROUND((u64)pt->poll_cycles * pt->cycles_mult, 32);
         while (samples-- > 0 && !ferror(pt->ftape))
           fwrite(&pt->bitsample, 1, sizeof(u8), pt->ftape);
       }
@@ -895,6 +892,114 @@ static void write_bank_x32k(unsigned short a, unsigned char d)
   z80_map_set(z80_write_map, a, a+0x7fff, PicoMem.vram+0x4000, 0);
 }
 
+// Sega mapper with a serial EEPROM (93C46, 64 x 16 bit) instead of SRAM, used
+// by some GG baseball games. 0xfffc bit 3 shows it at 0x8000, bit 7 resets it.
+// 0x8000 bit 0 is data in/out, 1 the clock, 2 chip select. The 128 bytes are
+// the first ones of the save memory, words low byte first.
+#define EE_DO	0x01
+#define EE_CLK	0x02
+#define EE_CS	0x04
+#define EE_ON	0x08 // visible at 0x8000
+#define EE_WEN	0x10 // writing allowed
+
+static void ee_store(int a, int count)
+{
+  if (!(Pico.ms.ee_ctl & EE_WEN) || Pico.sv.data == NULL) return;
+  while (count--) {
+    memcpy(Pico.sv.data + 2*a++, Pico.ms.ee_shift, 2);
+    Pico.sv.changed = 1;
+  }
+}
+
+static void write_eeprom_93c46(unsigned char d)
+{
+  struct PicoMS *ms = &Pico.ms;
+  int op = ms->ee_cmd >> 6, a = ms->ee_cmd & 0x3f;
+
+  if (!(d & EE_CS)) {
+    // deselected: the next start bit begins a new command. Always ready.
+    ms->ee_cnt = 0;
+    ms->ee_ctl |= EE_DO;
+  } else if ((d & EE_CLK) && !(ms->ee_ctl & EE_CLK)) {
+    if (ms->ee_cnt == 0) {
+      ms->ee_cnt = d & 1; // start bit
+    } else if (ms->ee_cnt < 9) {
+      // 2 bits command, 6 bits address
+      ms->ee_cmd = (ms->ee_cmd << 1) | (d & 1);
+      if (++ms->ee_cnt < 9) goto out;
+
+      op = ms->ee_cmd >> 6, a = ms->ee_cmd & 0x3f;
+      if (op == 2) { // read, starts with a 0 bit
+        if (Pico.sv.data) memcpy(ms->ee_shift, Pico.sv.data + 2*a, 2);
+        ms->ee_ctl &= ~EE_DO;
+      } else if (op == 3 || (op == 0 && (a >> 4) == 2)) { // erase, erase all
+        memset(ms->ee_shift, 0xff, 2);
+        ee_store(op ? a : 0, op ? 1 : 64);
+      } else if (op == 0 && (a >> 4) == 3)
+        ms->ee_ctl |= EE_WEN;
+      else if (op == 0 && (a >> 4) == 0)
+        ms->ee_ctl &= ~EE_WEN;
+    } else if (op == 2) {
+      ms->ee_ctl = (ms->ee_ctl & ~EE_DO) | (ms->ee_shift[1] >> 7);
+      ms->ee_shift[1] = (ms->ee_shift[1] << 1) | (ms->ee_shift[0] >> 7);
+      ms->ee_shift[0] <<= 1;
+      if (++ms->ee_cnt == 25) { // goes on with the next word
+        ms->ee_cmd = 0x80 | ((a + 1) & 0x3f);
+        if (Pico.sv.data) memcpy(ms->ee_shift, Pico.sv.data + 2*(ms->ee_cmd & 0x3f), 2);
+        ms->ee_cnt = 9;
+      }
+    } else if (ms->ee_cnt < 25 && (op == 1 || (op == 0 && (a >> 4) == 1))) {
+      ms->ee_shift[1] = (ms->ee_shift[1] << 1) | (ms->ee_shift[0] >> 7);
+      ms->ee_shift[0] = (ms->ee_shift[0] << 1) | (d & 1);
+      if (++ms->ee_cnt == 25) // write, write all
+        ee_store(op ? a : 0, op ? 1 : 64);
+    }
+  }
+out:
+  ms->ee_ctl = (ms->ee_ctl & ~(EE_CLK|EE_CS)) | (d & (EE_CLK|EE_CS));
+}
+
+static unsigned char read_eeprom_93c46(unsigned a)
+{
+  if (a == 0x8000)
+    return (Pico.ms.ee_ctl & (EE_DO|EE_CS)) | EE_CLK; // always 1, checked at start
+  return Pico.rom[((Pico.ms.carthw[0x0f] & bank_mask) << 14) + (a & 0x3fff)];
+}
+
+static void write_bank_93c46(unsigned short a, unsigned char d)
+{
+  if (a == 0x8000 && (Pico.ms.ee_ctl & EE_ON))
+    write_eeprom_93c46(d);
+  if (a < 0xfffc) return;
+  // never autodetected by its writes
+  if (Pico.ms.mapper != PMS_MAP_93C46) return;
+  elprintf(EL_Z80BNK, "bank ee93 %04x %02x @ %04x", a, d, z80_pc());
+  Pico.ms.carthw[a & 0x0f] = d;
+
+  switch (a & 0x0f)
+  {
+    case 0x0d:
+      d &= bank_mask;
+      z80_map_set(z80_read_map, 0x0400, 0x3fff, Pico.rom+0x400 + (d << 14), 0);
+      break;
+    case 0x0e:
+      d &= bank_mask;
+      z80_map_set(z80_read_map, 0x4000, 0x7fff, Pico.rom + (d << 14), 0);
+      break;
+    case 0x0c:
+      if (d & 0x80)
+        Pico.ms.ee_cnt = 0, Pico.ms.ee_ctl = EE_DO;
+      Pico.ms.ee_ctl = (Pico.ms.ee_ctl & ~EE_ON) | (d & EE_ON);
+      /*FALLTHROUGH*/
+    case 0x0f:
+      d = Pico.ms.carthw[0x0f] & bank_mask;
+      z80_map_set(z80_read_map, 0x8000, 0xbfff, Pico.rom + (d << 14), 0);
+      if (Pico.ms.ee_ctl & EE_ON)
+        z80_map_set(z80_read_map, 0x8000, 0x8000 + (1<<Z80_MEM_SHIFT)-1, read_eeprom_93c46, 1);
+      break;
+  }
+}
+
 char *mappers[] = {
   [PMS_MAP_SEGA]     = "Sega",
   [PMS_MAP_CODEM]    = "Codemasters",
@@ -907,6 +1012,7 @@ char *mappers[] = {
   [PMS_MAP_8KBRAM]   = "Taiwan 8K RAM",
   [PMS_MAP_XOR]      = "Korea XOR",
   [PMS_MAP_32KBRAM]  = "Sega 32K RAM",
+  [PMS_MAP_93C46]    = "Sega EEPROM",
 };
 
 // TODO auto-selecting is not really reliable.
@@ -931,6 +1037,7 @@ static void xwrite(unsigned int a, unsigned char d)
   case PMS_MAP_8KBRAM:  write_bank_x8k(a, d);   break;
   case PMS_MAP_32KBRAM: write_bank_x32k(a, d);  break;
   case PMS_MAP_XOR:     write_bank_xor(a, d);   break;
+  case PMS_MAP_93C46:   write_bank_93c46(a, d); break;
 
   case PMS_MAP_AUTO:
         // disable autodetection after some time
@@ -1001,6 +1108,12 @@ static u32 three_dee[] = {
   0x40008002 /* Zaxxon 3-D */   , 0x4fff8793 /* Maze Hunter */
 };
 
+// TMR product codes and hardware type for GG games with a 93C46 EEPROM
+static u32 eeprom_93c46[] = {
+  0x70002418 /* Majors Baseball */, 0x70002439 /* WS.Baseball */,
+  0x70012439 /* WS.Baseball v1 */ , 0x70002537 /* WS.Baseball 95 */
+};
+
 void PicoResetMS(void)
 {
   unsigned tmr;
@@ -1018,6 +1131,14 @@ void PicoResetMS(void)
   Pico.ms.mapcnt = Pico.ms.mapper = 0;
   if (PicoIn.mapper)
     Pico.ms.mapper = PicoIn.mapper;
+  else if (Pico.romsize >= 0x8000 && !(PicoIn.AHW & (PAHW_SG|PAHW_SC))) {
+    // Codemasters carts have a header: a checksum at 0x7fe6 and 0x10000 minus
+    // it at 0x7fe8. Micro Machines 2 (GG) isn't recognised by its bank writes.
+    ck = Pico.rom[0x7fe6] | (Pico.rom[0x7fe7] << 8);
+    id = Pico.rom[0x7fe8] | (Pico.rom[0x7fe9] << 8);
+    if (ck && ck + id == 0x10000)
+      Pico.ms.mapper = PMS_MAP_CODEM;
+  }
   Pico.m.hardware |= PMS_HW_JAP; // default region Japan if no TMR header
   if (PicoIn.regionOverride > 2)
     Pico.m.hardware &= ~PMS_HW_JAP;
@@ -1061,6 +1182,11 @@ void PicoResetMS(void)
       for (i = 0; i < sizeof(three_dee)/sizeof(*three_dee); i++)
         if ((id == three_dee[i] || ck == three_dee[i])) {
           Pico.m.hardware |= PMS_HW_3D; // uses 3-D glasses
+          break;
+        }
+      for (i = 0; i < sizeof(eeprom_93c46)/sizeof(*eeprom_93c46); i++)
+        if (id == eeprom_93c46[i] && !PicoIn.mapper) {
+          Pico.ms.mapper = PMS_MAP_93C46;
           break;
         }
       break;
@@ -1117,6 +1243,8 @@ void PicoPowerMS(void)
   PicoMem.ioports[0] = 0xc3; // hack to jump @0 at end of RAM to wrap around
   Pico.ms.mapper = PicoIn.mapper;
   PicoReset();
+  if (Pico.ms.mapper == PMS_MAP_93C46 && Pico.sv.data)
+    memset(Pico.sv.data, 0xff, 128); // blank EEPROM
 }
 
 void PicoMemSetupMS(void)
@@ -1177,8 +1305,8 @@ void PicoMemSetupMS(void)
     xwrite(0x0000, 0);
     xwrite(0x4000, 1);
     xwrite(0x8000, 2);
-  } else if (mapper == PMS_MAP_SEGA) {
-    xwrite(0xfffc, 0);
+  } else if (mapper == PMS_MAP_SEGA || mapper == PMS_MAP_93C46) {
+    xwrite(0xfffc, mapper == PMS_MAP_93C46 ? 0x80 : 0); // resets the EEPROM
     xwrite(0xfffd, 0);
     xwrite(0xfffe, 1);
     xwrite(0xffff, 2);
@@ -1227,8 +1355,8 @@ void PicoStateLoadedMS(void)
     xwrite(0x0000, carthw[0]);
     xwrite(0x4000, carthw[1]);
     xwrite(0x8000, carthw[2]);
-  } else if (mapper == PMS_MAP_SEGA) {
-    xwrite(0xfffc, carthw[0x0c]);
+  } else if (mapper == PMS_MAP_SEGA || mapper == PMS_MAP_93C46) {
+    xwrite(0xfffc, carthw[0x0c] & (mapper == PMS_MAP_93C46 ? 0x7f : 0xff));
     xwrite(0xfffd, carthw[0x0d]);
     xwrite(0xfffe, carthw[0x0e]);
     xwrite(0xffff, carthw[0x0f]);
@@ -1295,8 +1423,8 @@ void PicoFrameMS(void)
       PicoParseSATSMS(y-1-lines);
 
     // take over status bits from previously rendered line TODO: cycle exact?
-    pv->status |= sprites_status;
-    sprites_status = 0;
+    pv->status |= Pico.ms.vdp_statlatch;
+    Pico.ms.vdp_statlatch = 0;
 
     // Interrupt handling. Simulate interrupt flagged and immediately reset in
     // same insn by flagging the irq, execute for 1 insn, then checking if the

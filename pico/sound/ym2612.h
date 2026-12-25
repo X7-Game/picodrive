@@ -163,7 +163,7 @@ typedef struct
 
 	FM_OPN		OPN;				/* OPN state            */
 
-	UINT32		slot_mask;			/* active slot mask (performance hack) */
+	UINT32		slot_mask;			/* active slot mask (performance hack), must match EG state */
 	UINT32		ssg_mask;			/* active ssg mask (performance hack) */
 } YM2612;
 #endif
@@ -177,6 +177,9 @@ void YM2612ResetChip_(void);
 int  YM2612UpdateOne_(s32 *buffer, int length, int stereo, int is_buf_empty);
 
 int  YM2612Write_(unsigned int a, unsigned int v);
+int  YM2612WriteNoSync(unsigned int addr, unsigned int v);
+int  YM2612SkipStart(void);
+int  YM2612SkipAt(int pos);
 //unsigned char YM2612Read_(void);
 
 int  YM2612PicoTick_(int n);
@@ -203,7 +206,7 @@ void   YM2612PicoStateLoad3(const void *buf_, size_t size);
 	(PicoIn.opt & POPT_EXT_FM ? YM2612ResetChip_940 : YM2612ResetChip_)()
 #define YM2612PicoStateLoad() \
 	(PicoIn.opt & POPT_EXT_FM ? YM2612PicoStateLoad_940 : YM2612PicoStateLoad_)()
-#define YM2612UpdateOne(buffer, length, sterao, isempty) \
+#define YM2612UpdateOne(buffer, length, stereo, isempty) \
 	(PicoIn.opt & POPT_EXT_FM ? YM2612UpdateOne_940 : YM2612UpdateOne_)(buffer, length, stereo, isempty)
 #endif /* __GP2X__ */
 

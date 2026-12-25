@@ -336,7 +336,7 @@ enum { AM_IDX, AM_IDXPOST, AM_IDXREG, AM_IDXPRE };
 // XXX: tcache_ptr type for SVP and SH2 compilers differs..
 #define EMIT_PTR(ptr, x) \
 	do { \
-		*(u32 *)(ptr) = x; \
+		*(u32 *)emith_code_rw(ptr) = x; \
 		ptr = (void *)((u8 *)(ptr) + sizeof(u32)); \
 	} while (0)
 
@@ -601,7 +601,7 @@ static void emith_move_imm64(int r, int wx, int64_t imm)
 } while (0)
 #define emith_move_r_imm_s8_patch(ptr, imm) do { \
 	u32 *ptr_ = (u32 *)ptr; \
-	int r_ = *ptr_ & 0x1f; \
+	int r_ = *(u32 *)emith_code_rw(ptr_) & 0x1f; \
 	if ((s8)(imm) < 0) \
 		EMIT_PTR(ptr_, A64_MOVN_IMM(r_, ~(s8)(imm), 0)); \
 	else \
@@ -1015,11 +1015,22 @@ static void emith_ldst_offs(int sz, int rd, int rn, int o9, int ld, int mode)
 
 #define emith_jump(target) do {\
 	u32 disp_ = (u8 *)target - (u8 *)tcache_ptr; \
-	EMIT(A64_B(disp_ & 0x0fffffff)); \
+	if (disp_ + 0x08000000u < 0x10000000u) /* fits into imm26 */ \
+		EMIT(A64_B(disp_ & 0x0fffffff)); \
+	else { \
+		/* same as above, tcache may be far from the code */ \
+		int _t = rcache_get_tmp(); \
+		emith_move_r_ptr_imm(_t, (uptr)target); \
+		EMIT(A64_BR(_t)); \
+		rcache_free_tmp(_t); \
+	} \
 } while (0)
 
-#define emith_jump_patchable(target) \
-	emith_jump(target)
+#define emith_jump_patchable(target) do { \
+	u32 disp_ = (u8 *)target - (u8 *)tcache_ptr; \
+	/* must stay 4 bytes, this insn gets patched later */ \
+	EMIT(A64_B(disp_ & 0x0fffffff)); \
+} while (0)
 
 #define emith_jump_cond(cond, target) do { \
 	u32 disp_ = (u8 *)target - (u8 *)tcache_ptr; \
@@ -1035,10 +1046,11 @@ static void emith_ldst_offs(int sz, int rd, int rn, int o9, int ld, int mode)
 #define emith_jump_patch(ptr, target, pos) do { \
 	u32 *ptr_ = (u32 *)ptr; \
 	u32 disp_ = (u8 *)target - (u8 *)ptr, mask_; \
-	if ((*ptr_ & 0xff000000) == 0x54000000) \
+	u32 op_ = *(u32 *)emith_code_rw(ptr_); \
+	if ((op_ & 0xff000000) == 0x54000000) \
 		mask_ = 0xff00001f, disp_ <<= 5; /* B.cond, range 21 bit */ \
 	else	mask_ = 0xfc000000;		 /* B[L], range 28 bit */ \
-	EMIT_PTR(ptr_, (*ptr_ & mask_) | ((disp_ >> 2) & ~mask_)); \
+	EMIT_PTR(ptr_, (op_ & mask_) | ((disp_ >> 2) & ~mask_)); \
 	if ((void *)(pos) != NULL) *(u8 **)(pos) = (u8 *)(ptr_-1); \
 } while (0)
 
@@ -1065,7 +1077,16 @@ static void emith_ldst_offs(int sz, int rd, int rn, int o9, int ld, int mode)
 
 #define emith_call(target) do { \
 	u32 disp_ = (u8 *)target - (u8 *)tcache_ptr; \
-	EMIT(A64_BL(disp_ & 0x0fffffff)); \
+	if (disp_ + 0x08000000u < 0x10000000u) /* fits into imm26 */ \
+		EMIT(A64_BL(disp_ & 0x0fffffff)); \
+	else { \
+		/* tcache can be far away from the code, e.g. on apple silicon \
+		 * where it has to be mmaped with MAP_JIT */ \
+		int _t = rcache_get_tmp(); \
+		emith_move_r_ptr_imm(_t, (uptr)target); \
+		EMIT(A64_BLR(_t)); \
+		rcache_free_tmp(_t); \
+	} \
 } while (0)
 #define emith_call_cond(cond, target) \
 	emith_call(target)
@@ -1119,7 +1140,7 @@ static void emith_ldst_offs(int sz, int rd, int rn, int o9, int ld, int mode)
 #define emith_insn_ptr()	((u8 *)tcache_ptr)
 #define	emith_flush()		/**/
 #define host_instructions_updated(base, end, force) \
-	do { if (force) __builtin___clear_cache(base, end); } while (0)
+	do { if (force) __builtin___clear_cache((char *)(base), (char *)(end)); } while (0)
 #define	emith_update_cache()	/**/
 #define emith_rw_offs_max()	0x1ff
 #define emith_uext_ptr(r)	/**/

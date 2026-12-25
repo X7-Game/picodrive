@@ -27,6 +27,9 @@
  * - better constant propagation
  * - bug fixing
  */
+#include "drc_sr.h"
+DRC_DECLARE_SR;
+
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,15 +220,15 @@ static void REGPARM(3) *sh2_drc_log_entry(void *block, SH2 *sh2, u32 sr)
   if (block != NULL) {
 #if defined PDB
     dbg(8, "= %csh2 enter %08x %p, c=%d", sh2->is_slave?'s':'m',
-      sh2->pc, block, ((signed int)sr >> 12)+1);
+      sh2->pc, block, SH2_DRC_CYCLES(sr));
     pdb_step(sh2, sh2->pc);
 #elif (DRC_DEBUG & 8)
     if (lastpc != sh2->pc) {
       if (lastcnt)
         dbg(8, "= %csh2 enter %08x %p (%d times), c=%d", sh2->is_slave?'s':'m',
-          lastpc, lastblock, lastcnt, (signed int)sr >> 12);
+          lastpc, lastblock, lastcnt, SH2_DRC_CYCLES(sr));
       dbg(8, "= %csh2 enter %08x %p, c=%d", sh2->is_slave?'s':'m',
-        sh2->pc, block, (signed int)sr >> 12);
+        sh2->pc, block, SH2_DRC_CYCLES(sr));
       lastpc = sh2->pc;
       lastblock = block;
       lastcnt = 0;
@@ -393,7 +396,11 @@ static struct block_link *blink_free[TCACHE_BUFFERS];
 #define RAM_SIZE(tcid) 			((tcid) ? 0x1000 : 0x40000)
 #define INVAL_PAGE_SIZE 0x100
 
-static struct block_list *inactive_blocks[TCACHE_BUFFERS];
+// inactive blocks, in a small bucket table so that reuse lookups only have to
+// walk a fraction of the blocks deactivated since the last tcache flush
+#define INACTIVE_HASH_BITS 5
+#define INACTIVE_HASH_SIZE (1 << INACTIVE_HASH_BITS)
+static struct block_list *inactive_blocks[TCACHE_BUFFERS][INACTIVE_HASH_SIZE];
 
 // array of pointers to block_lists for RAM and 2 data arrays
 // each array has len: sizeof(mem) / INVAL_PAGE_SIZE 
@@ -511,8 +518,7 @@ static guest_reg_t guest_regs[SH2_REGS];
 // generated functions called from C, to be called only through host_call()
 static void REGPARM(1) (*sh2_drc_entry)(SH2 *sh2);
 #ifdef DRC_SR_REG
-void REGPARM(1) (*sh2_drc_save_sr)(SH2 *sh2);
-void REGPARM(1) (*sh2_drc_restore_sr)(SH2 *sh2);
+SH2 *sh2_drc_owner;
 #endif
 
 // generated DRC helper functions, only called from generated code via emith_call*()
@@ -530,6 +536,7 @@ static u32  REGPARM(1) (*sh2_drc_read32)(u32 a);
 static u32  REGPARM(1) (*sh2_drc_read8_poll)(u32 a);
 static u32  REGPARM(1) (*sh2_drc_read16_poll)(u32 a);
 static u32  REGPARM(1) (*sh2_drc_read32_poll)(u32 a);
+static void            (*sh2_drc_poll_skip)(void);
 static void REGPARM(2) (*sh2_drc_write8)(u32 a, u32 d);
 static void REGPARM(2) (*sh2_drc_write16)(u32 a, u32 d);
 static void REGPARM(2) (*sh2_drc_write32)(u32 a, u32 d);
@@ -858,12 +865,12 @@ static void dr_block_unlink(struct block_link *bl, int emit_jump)
         emith_jump_patch(jump, sh2_drc_dispatcher, &jump);
       } else if (bl->type == BL_LDJMP) { // restore: load pc, jump @dispatcher
         // inlined: @jump load target_pc, far jump to dispatcher
-        memcpy(jump, bl->jdisp, emith_jump_at_size());
+        memcpy(emith_code_rw(jump), bl->jdisp, emith_jump_at_size());
         jsz = emith_jump_at_size();
       } else if (bl->type == BL_JCCBLX) { // jump cond @blx; @blx: load pc, jump
         // via blx: @jump near jumpcc to blx; @blx load target_pc, far jump
         emith_jump_patch(bl->jump, bl->blx, &jump);
-        memcpy(bl->blx, bl->jdisp, emith_jump_at_size());
+        memcpy(emith_code_rw(bl->blx), bl->jdisp, emith_jump_at_size());
         host_instructions_updated(bl->blx, (char *)bl->blx + emith_jump_at_size(), 1);
       } else {
         printf("unknown BL type %d\n", bl->type);
@@ -923,6 +930,19 @@ static struct block_link *dr_prepare_ext_branch(struct block_entry *owner, u32 p
 #endif
 }
 
+// note in which parts of the SDRAM something is marked. It's never taken back
+// for a single block, only when all blocks are removed.
+static void dr_mark_any(u32 addr, u32 end, u32 mask)
+{
+  u32 idx;
+
+  for (idx = (addr & mask) >> SH2_DRCBLK_ANY_SHIFT;
+       addr < end && idx <= mask >> SH2_DRCBLK_ANY_SHIFT; idx++) {
+    sh2s[0].drcblk_any[idx] = sh2s[1].drcblk_any[idx] = 1;
+    addr = (addr | ((1 << SH2_DRCBLK_ANY_SHIFT) - 1)) + 1;
+  }
+}
+
 static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u32 nolit)
 {
   u8 *drc_ram_blk = NULL, *lit_ram_blk = NULL;
@@ -945,6 +965,10 @@ static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u3
       shift = SH2_DRCBLK_RAM_SHIFT;
     }
     mask = RAM_SIZE(tcache_id) - 1;
+    if (tcache_id == 0) {
+      dr_mark_any(block->addr, block->addr + block->size, mask);
+      dr_mark_any(block->addr_lit, block->addr_lit + block->size_lit, mask);
+    }
 
     // mark recompiled insns
     addr = block->addr & ~((1 << shift) - 1);
@@ -1044,7 +1068,8 @@ static void dr_rm_block_entry(struct block_desc *bd, int tcache_id, u32 nolit, i
     }
 
     dr_mark_memory(-1, bd, tcache_id, nolit);
-    add_to_block_list(&inactive_blocks[tcache_id], bd);
+    add_to_block_list(&inactive_blocks[tcache_id][(bd->addr >> 1) &
+                       (INACTIVE_HASH_SIZE - 1)], bd);
   }
   bd->active = 0;
 
@@ -1073,7 +1098,8 @@ static void dr_rm_block_entry(struct block_desc *bd, int tcache_id, u32 nolit, i
 static struct block_desc *dr_find_inactive_block(int tcache_id, u16 crc,
   u32 addr, int size, u32 addr_lit, int size_lit)
 {
-  struct block_list **head = &inactive_blocks[tcache_id];
+  struct block_list **head = &inactive_blocks[tcache_id][(addr >> 1) &
+                               (INACTIVE_HASH_SIZE - 1)];
   struct block_list *current;
 
   for (current = *head; current != NULL; current = current->next) {
@@ -1292,6 +1318,10 @@ static void dr_flush_tcache(int tcid)
   memset(unresolved_links[tcid], 0, sizeof(*unresolved_links[0]) * HASH_TABLE_SIZE(tcid));
   memset(hash_tables[tcid], 0, sizeof(*hash_tables[0]) * HASH_TABLE_SIZE(tcid));
 
+  // both cases below clear drcblk_ram
+  memset(sh2s[0].drcblk_any, 0, sizeof(sh2s[0].drcblk_any));
+  memset(sh2s[1].drcblk_any, 0, sizeof(sh2s[1].drcblk_any));
+
   if (tcid == 0) { // ROM, RAM
     memset(Pico32xMem->drcblk_ram, 0, sizeof(Pico32xMem->drcblk_ram));
     memset(Pico32xMem->drclit_ram, 0, sizeof(Pico32xMem->drclit_ram));
@@ -1315,7 +1345,8 @@ static void dr_flush_tcache(int tcid)
 
   for (i = 0; i < RAM_SIZE(tcid) / INVAL_PAGE_SIZE; i++)
     discard_block_list(&inval_lookup[tcid][i]);
-  discard_block_list(&inactive_blocks[tcid]);
+  for (i = 0; i < INACTIVE_HASH_SIZE; i++)
+    discard_block_list(&inactive_blocks[tcid][i]);
 }
 
 static void *dr_failure(void)
@@ -2766,6 +2797,8 @@ static void emit_sync_t_to_sr(void)
   }
 }
 
+static int poll_read_count; // reads with polling check emitted so far
+
 // rd = @(arg0)
 static int emit_memhandler_read(int size)
 {
@@ -2780,13 +2813,14 @@ static int emit_memhandler_read(int size)
 #endif
   rcache_invalidate_tmp();
 
-  if (size & MF_POLLING)
+  if (size & MF_POLLING) {
+    poll_read_count++;
     switch (size & MF_SIZEMASK) {
     case 0:   emith_call(sh2_drc_read8_poll);   break; // 8
     case 1:   emith_call(sh2_drc_read16_poll);  break; // 16
     case 2:   emith_call(sh2_drc_read32_poll);  break; // 32
     }
-  else
+  } else
     switch (size & MF_SIZEMASK) {
     case 0:   emith_call(sh2_drc_read8);        break; // 8
     case 1:   emith_call(sh2_drc_read16);       break; // 16
@@ -2796,6 +2830,30 @@ static int emit_memhandler_read(int size)
   hr = rcache_get_tmp_ret();
   rcache_set_x16(hr, (size & MF_SIZEMASK) < 2, 0);
   return hr;
+}
+
+// Does each turn of a loop do the same if it reads the same? It does if nothing
+// that is used comes from the turn before.
+static int is_loop_repeatable(int first, int last)
+{
+  u32 used = 0, set = 0;
+  int i;
+
+  for (i = first; i <= last; i++) {
+    used |= ops[i].source & ~set;
+    set |= ops[i].dest;
+  }
+  return !(used & set & ~BITMASK3(SHR_PC, SHR_SR, SHR_MEM));
+}
+
+// A turn of a poll loop is over, and the loop goes on. Leave out the turns that
+// would only read the same again, see p32x_sh2_poll_skip()
+static void emit_poll_skip(int cycles)
+{
+  int tmp = rcache_get_tmp_arg(1);
+  emith_move_r_imm(tmp, cycles);
+  rcache_free_tmp(tmp);
+  emith_call(sh2_drc_poll_skip);
 }
 
 // @(arg0) = arg1
@@ -2864,7 +2922,8 @@ static int emit_memhandler_read_rr(SH2 *sh2, sh2_reg_e rd, sh2_reg_e rs, s32 off
   } else if (size & MF_POSTINCR) {
     hr = rcache_get_tmp_arg(0);
     hr2 = rcache_get_reg(rs, RC_GR_RMW, NULL);
-    emith_add_r_r_imm(hr, hr2, offs);
+    if (offs || hr != hr2)
+      emith_add_r_r_imm(hr, hr2, offs);
     emith_add_r_imm(hr2, 1 << (size & MF_SIZEMASK));
     if (gconst_get(rs, &val))
       gconst_set(rs, val + (1 << (size & MF_SIZEMASK)));
@@ -3241,6 +3300,7 @@ static void emit_branch_linkage_code(SH2 *sh2, struct block_desc *block, int tca
 }
 
 #define FLUSH_CYCLES(sr) \
+  drcf.loop_cycles += cycles; \
   if (cycles > 0) \
     emith_sub_r_imm(sr, cycles << 12); \
   else if (cycles < 0) /* may happen after a branch not taken */ \
@@ -3252,6 +3312,7 @@ static void sh2_smc_rm_blocks(u32 a, int len, int tcache_id, int free);
 
 static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
 {
+  plat_drc_jit_protect(1); // called from generated code, tcache must be writable
   // branch targets in current block
   static struct linkage branch_targets[MAX_LOCAL_TARGETS];
   int branch_target_count = 0;
@@ -3271,6 +3332,9 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
     u32 pending_branch_direct:1;
     u32 pending_branch_indirect:1;
     u32 Tflag:2, Mflag:2;
+    int loop_start;   // for poll loops: first insn
+    int loop_cycles;  // cycles of a turn up to now
+    int loop_reads;   // poll_read_count at the start
   } drcf = { 0, };
 
 #if LOOP_OPTIMIZER
@@ -3294,7 +3358,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
   int tmp, tmp2;
   int cycles;
   int i, v;
-  u32 u, m1, m2, m3, m4;
+  u32 u, m1, m2, m2_mov, m3, m4;
   int op;
   u16 crc;
 
@@ -3310,6 +3374,11 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
 
   // initial passes to disassemble and analyze the block
   crc = scan_block(base_pc, sh2->is_slave, op_flags, &end_pc, &base_literals, &end_literals);
+#ifdef SH2_DRC_SINGLE_STEP
+  // one instruction per block (plus a delay slot) so that a budget of one
+  // cycle retires exactly one instruction, as sh2_execute_interpreter() does
+  end_pc = base_pc + ((op_flags[1] & OF_DELAY_OP) ? 4 : 2);
+#endif
   end_literals = dr_check_nolit(base_literals, end_literals, tcache_id);
   if (base_literals == end_literals) // map empty lit section to end of code
     base_literals = end_literals = end_pc;
@@ -3330,11 +3399,12 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
       base_pc, end_pc, base_literals, end_literals, block->entryp->tcache_ptr);
     dr_activate_block(block, tcache_id, sh2->is_slave);
     emith_update_cache();
+    plat_drc_jit_protect(0); // returning to generated code
     return block->entryp[0].tcache_ptr;
   }
 
   // collect branch_targets that don't land on delay slots
-  m1 = m2 = m3 = m4 = v = op = 0;
+  m1 = m2 = m2_mov = m3 = m4 = v = op = 0;
   for (pc = base_pc, i = 0; pc < end_pc; i++, pc += 2) {
     if (op_flags[i] & OF_DELAY_OP)
       op_flags[i] &= ~OF_BTARGET;
@@ -3366,7 +3436,8 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
     // (scan_block marks loops only if they meet conditions a through c)
     // d. idle loops do not modify anything but PC,SR and contain no branches
     // e. delay/poll loops do not modify anything but the concerned reg,PC,SR
-    // f. loading constants into registers inside the loop is allowed
+    // f. loading constants into registers inside the loop, and moving
+    //    registers in a poll loop, is allowed
     // g. a delay/poll loop must have a conditional branch somewhere
     // h. an idle loop must not have a conditional branch
     if (op_flags[i] & OF_BTARGET) {
@@ -3375,7 +3446,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
       drcf.pending_branch_direct = drcf.pending_branch_indirect = 0;
       op = OF_IDLE_LOOP; // loop type
       v = i;
-      m1 = m2 = m3 = m4 = 0;
+      m1 = m2 = m2_mov = m3 = m4 = 0;
       if (!drcf.loop_type)   // reset basic loop it it isn't recognized as loop
         op_flags[i] &= ~OF_BASIC_LOOP;
     }
@@ -3388,11 +3459,15 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         op = OF_POLL_LOOP;
         m1 |= ops[i].dest;   // loop poll/delay regs
       } else if (op_flags[i] & OF_DELAY_INSN) {
-        op = OF_DELAY_LOOP;
+        if (op != OF_POLL_LOOP)  // poll wins, delay loops get collapsed
+          op = OF_DELAY_LOOP;
         m1 |= ops[i].dest;
-      } else if (ops[i].op != OP_LOAD_POOL && ops[i].op != OP_LOAD_CONST
-              && (ops[i].op != OP_MOVE || op != OF_POLL_LOOP)) {
-        // not (MOV @(PC) or MOV # or (MOV reg and poll)),   condition f
+      } else if (ops[i].op == OP_MOVE) {
+        // MOV reg: allowed in poll loops, decided when the loop closes.
+        // (LDS/STS/STC of MACH/MACL/PR are OP_MOVE too, so take GPRs only)
+        m2_mov |= ops[i].dest & (BITMASK1(SHR_PC) - 1);
+      } else if (ops[i].op != OP_LOAD_POOL && ops[i].op != OP_LOAD_CONST) {
+        // not (MOV @(PC) or MOV #),   condition f
         m2 |= ops[i].dest;   // regs modified by other insns
       }
       // branch detector
@@ -3406,6 +3481,8 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         drcf.pending_branch_indirect = 1;       // conditions g,h - cond.branch
       // poll/idle loops terminate with their backwards branch to the loop start
       if (drcf.pending_branch_direct && !(op_flags[i+1] & OF_DELAY_OP)) {
+        if (op != OF_POLL_LOOP)
+          m2 |= m2_mov;   // only a poll loop may move registers, condition f
         m2 &= ~(m1 | BITMASK3(SHR_PC, SHR_SR, SHR_T)); // conditions d,e + g,h
         if (m2 || ((op == OF_IDLE_LOOP) == (drcf.pending_branch_indirect)))
           op = 0;                               // conditions not met
@@ -3434,8 +3511,10 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
 
   block = dr_add_block(branch_target_count, base_pc, end_pc - base_pc,
     base_literals, end_literals-base_literals, crc, sh2->is_slave, &blkid_main);
-  if (block == NULL)
+  if (block == NULL) {
+    plat_drc_jit_protect(0); // returning to generated code
     return NULL;
+  }
 
   block_entry_ptr = tcache_ptr;
   dbg(2, "== %csh2 block #%d,%d %08x-%08x,%08x-%08x -> %p", sh2->is_slave ? 's' : 'm',
@@ -3504,6 +3583,9 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
       drcf.loop_type = op_flags[i] & OF_LOOP;
       drcf.delay_reg = -1;
       drcf.polling = (drcf.loop_type == OF_POLL_LOOP ? MF_POLLING : 0);
+      drcf.loop_start = i;
+      drcf.loop_cycles = 0;
+      drcf.loop_reads = poll_read_count;
 #endif
 
       rcache_clean();
@@ -4216,8 +4298,13 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
       case 0x0d: // XTRCT  Rm,Rn        0010nnnnmmmm1101
         tmp2 = rcache_get_reg(GET_Rm(), RC_GR_READ, NULL);
         tmp  = rcache_get_reg(GET_Rn(), RC_GR_RMW, &tmp3);
-        emith_lsr(tmp, tmp3, 16);
-        emith_or_r_r_lsl(tmp, tmp2, 16);
+        if (GET_Rm() == GET_Rn()) {
+          // both halves come from the same register, which is just a rotate
+          emith_ror(tmp, tmp3, 16);
+        } else {
+          emith_lsr(tmp, tmp3, 16);
+          emith_or_r_r_lsl(tmp, tmp2, 16);
+        }
         goto end_op;
       case 0x0e: // MULU.W Rm,Rn        0010nnnnmmmm1110
       case 0x0f: // MULS.W Rm,Rn        0010nnnnmmmm1111
@@ -4651,6 +4738,8 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
           FLUSH_CYCLES(sr);
           rcache_get_reg_arg(0, GET_Rn(), NULL);
           tmp = emit_memhandler_read(0);
+          // the read dropped SR if it isn't statically mapped
+          sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
           emith_clr_t_cond(sr);
           emith_cmp_r_imm(tmp, 0);
           emith_set_t_cond(sr, DCOND_EQ);
@@ -5026,7 +5115,17 @@ end_op:
             pinned_loop_count ++;
           }
 #endif
-          if (cond != -1) {
+          // does another turn of a poll loop begin here?
+          int again = drcf.loop_type == OF_POLL_LOOP &&
+              target_pc == base_pc + 2*drcf.loop_start &&
+              poll_read_count == drcf.loop_reads + 1 &&
+              drcf.loop_cycles <= 20 && is_loop_repeatable(drcf.loop_start, i);
+          if (again && cond != -1) {
+            EMITH_JMP_START(emith_invert_cond(cond));
+            emit_poll_skip(drcf.loop_cycles);
+            emith_jump(target);
+            EMITH_JMP_END(emith_invert_cond(cond));
+          } else if (cond != -1) {
             if (emith_jump_patch_inrange(tcache_ptr, target)) {
               emith_jump_cond(cond, target);
             } else {
@@ -5036,6 +5135,8 @@ end_op:
               EMITH_JMP_END(emith_invert_cond(cond));
             }
           } else {
+            if (again)
+              emit_poll_skip(drcf.loop_cycles);
             emith_jump(target);
             rcache_invalidate();
           }
@@ -5226,7 +5327,7 @@ end_op:
   // fill blx backup; do this last to backup final patched code
   for (i = 0; i < block->entry_count; i++)
     for (bl = block->entryp[i].o_links; bl; bl = bl->o_next)
-      memcpy(bl->jdisp, bl->blx ? bl->blx : bl->jump, emith_jump_at_size());
+      memcpy(bl->jdisp, emith_code_rw(bl->blx ? bl->blx : bl->jump), emith_jump_at_size());
 
   ring_alloc(&tcache_ring[tcache_id], tcache_ptr - block_entry_ptr);
   host_instructions_updated(block_entry_ptr, tcache_ptr, 1);
@@ -5251,6 +5352,7 @@ end_op:
  printf("~~~\n");
 */
 
+  plat_drc_jit_protect(0); // returning to generated code
   return block_entry_ptr;
 }
 
@@ -5266,6 +5368,21 @@ static void sh2_generate_utils(void)
   host_arg2reg(arg2, 2);
   host_arg2reg(arg3, 3);
 
+#ifdef SH2_FAST_MAP
+  emith_flush();
+  sh2_drc_read32 = (void *)tcache_ptr;
+  emith_sh2_fast_read(2);
+  sh2_drc_read16 = (void *)tcache_ptr;
+  emith_sh2_fast_read(1);
+  sh2_drc_read8 = (void *)tcache_ptr;
+  emith_sh2_fast_read(0);
+  sh2_drc_write32 = (void *)tcache_ptr;
+  emith_sh2_fast_write(2);
+  sh2_drc_write16 = (void *)tcache_ptr;
+  emith_sh2_fast_write(1);
+  sh2_drc_write8 = (void *)tcache_ptr;
+  emith_sh2_fast_write(0);
+#else
   // sh2_drc_write8(u32 a, u32 d)
   sh2_drc_write8 = (void *)tcache_ptr;
   emith_ctx_read_ptr(arg2, offsetof(SH2, write8_tab));
@@ -5328,8 +5445,18 @@ static void sh2_generate_utils(void)
   emith_abijump_reg(arg2);
   emith_flush();
 
+#endif
+
+  // sh2_drc_poll_skip(void), with the cycles of a turn in arg1
+  sh2_drc_poll_skip = (void *)tcache_ptr;
+  emith_move_r_r_ptr(arg0, CONTEXT_REG);
+  emith_abijump(p32x_sh2_poll_skip);
+  emith_flush();
+
   // d = sh2_drc_read8_poll(u32 a)
   sh2_drc_read8_poll = (void *)tcache_ptr;
+  emith_move_r_imm(arg1, 0);
+  emith_ctx_write(arg1, offsetof(SH2, poll_same));
   emith_ctx_read_ptr(arg1, offsetof(SH2, read8_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);
@@ -5348,6 +5475,8 @@ static void sh2_generate_utils(void)
 
   // d = sh2_drc_read16_poll(u32 a)
   sh2_drc_read16_poll = (void *)tcache_ptr;
+  emith_move_r_imm(arg1, 0);
+  emith_ctx_write(arg1, offsetof(SH2, poll_same));
   emith_ctx_read_ptr(arg1, offsetof(SH2, read16_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);
@@ -5365,6 +5494,8 @@ static void sh2_generate_utils(void)
 
   // d = sh2_drc_read32_poll(u32 a)
   sh2_drc_read32_poll = (void *)tcache_ptr;
+  emith_move_r_imm(arg1, 0);
+  emith_ctx_write(arg1, offsetof(SH2, poll_same));
   emith_ctx_read_ptr(arg1, offsetof(SH2, read32_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);
@@ -5474,6 +5605,11 @@ static void sh2_generate_utils(void)
 #else
   emith_jump_cond(DCOND_NE, sh2_drc_dispatcher);
 #endif
+  // respect the cycles left on the return path too, mid-block jumps skip the
+  // dispatcher entry checks
+  sr = rcache_get_reg(SHR_SR, RC_GR_READ, NULL);
+  emith_cmp_r_imm(sr, 0);
+  emith_jump_cond(DCOND_LT, sh2_drc_exit);
   emith_read_r_r_offs_ptr(arg0, arg1, offsetof(SH2, rts_cache) + sizeof(void *));
   emith_sub_r_imm(arg2, (u32)(2*sizeof(void *)));
   emith_and_r_imm(arg2, (ARRAY_SIZE(sh2s->rts_cache)-1) * 2*sizeof(void *));
@@ -5547,24 +5683,6 @@ static void sh2_generate_utils(void)
   emith_jump(sh2_drc_dispatcher);
   emith_flush();
 
-#ifdef DRC_SR_REG
-  // sh2_drc_save_sr(SH2 *sh2)
-  sh2_drc_save_sr = (void *)tcache_ptr;
-  tmp = rcache_get_reg(SHR_SR, RC_GR_READ, NULL);
-  emith_write_r_r_offs(tmp, arg0, SHR_SR * 4);
-  rcache_invalidate();
-  emith_ret();
-  emith_flush();
-
-  // sh2_drc_restore_sr(SH2 *sh2)
-  sh2_drc_restore_sr = (void *)tcache_ptr;
-  tmp = rcache_get_reg(SHR_SR, RC_GR_WRITE, NULL);
-  emith_read_r_r_offs(tmp, arg0, SHR_SR * 4);
-  rcache_flush();
-  emith_ret();
-  emith_flush();
-#endif
-
 #ifdef PDB_NET
   // debug
   #define MAKE_READ_WRAPPER(func) { \
@@ -5626,10 +5744,6 @@ static void sh2_generate_utils(void)
   host_dasm_new_symbol(sh2_drc_read8_poll);
   host_dasm_new_symbol(sh2_drc_read16_poll);
   host_dasm_new_symbol(sh2_drc_read32_poll);
-#ifdef DRC_SR_REG
-  host_dasm_new_symbol(sh2_drc_save_sr);
-  host_dasm_new_symbol(sh2_drc_restore_sr);
-#endif
 #endif
 
 #if DRC_DEBUG
@@ -5704,43 +5818,71 @@ static void sh2_smc_rm_blocks(u32 a, int len, int tcache_id, int free)
 
 void sh2_drc_wcheck_ram(u32 a, unsigned len, SH2 *sh2)
 {
+  plat_drc_jit_protect(1); // patches block links
   sh2_smc_rm_blocks(a, len, 0, 0);
+  plat_drc_jit_protect(0);
 }
 
 void sh2_drc_wcheck_da(u32 a, unsigned len, SH2 *sh2)
 {
+  plat_drc_jit_protect(1); // patches block links
   sh2_smc_rm_blocks(a, len, 1 + sh2->is_slave, 0);
+  plat_drc_jit_protect(0);
 }
 
 int sh2_execute_drc(SH2 *sh2c, int cycles)
 {
   int ret_cycles;
+#ifdef DRC_SR_REG
+  SH2 *prev_owner = sh2_drc_owner;
+#endif
 
   // cycles are kept in SHR_SR unused bits (upper 20)
   // bit11 contains T saved for delay slot
   // others are usual SH2 flags
+  // The run is seeded one cycle low so the generated cycle test is a plain
+  // sign test, see SH2_DRC_CYCLES() in cpu/sh2/sh2.h.
   sh2c->sr &= 0x3f3;
-  sh2c->sr |= (cycles-1) << 12;
+  sh2c->sr |= SH2_DRC_CYCLES_SEED(cycles);
 #if (DRC_DEBUG & 8)
   lastpc = lastcnt = 0;
 #endif
 
   sh2c->state |= SH2_IN_DRC;
+#ifdef DRC_SR_REG
+  // a nested run saves the owner's SR on the host stack in the generated
+  // entry. Publish it first so C code can still see it, and make the new
+  // context the owner of the pinned register.
+  if (prev_owner)
+    prev_owner->sr = (s32)_sh2_sr;
+  sh2_drc_owner = sh2c;
+#endif
+  // tcache is executable whenever generated code runs: it's only writable
+  // while a writer has it switched, and every writer (block compile, link
+  // patching, flush, init) restores the executable mode before returning.
   host_call(sh2_drc_entry, (SH2 *))(sh2c);
+#ifdef DRC_SR_REG
+  // the generated exit restored the previous owner's SR. Pick up changes C
+  // made to its context while the nested run was active.
+  if (prev_owner)
+    _sh2_sr = (s32)prev_owner->sr;
+  sh2_drc_owner = prev_owner;
+#endif
   sh2c->state &= ~SH2_IN_DRC;
 
   // TODO: irq cycles
-  ret_cycles = (int32_t)sh2c->sr >> 12;
-  if (ret_cycles >= 0)
+  ret_cycles = SH2_DRC_CYCLES(sh2c->sr);
+  if (ret_cycles > 0)
     dbg(1, "warning: drc returned with cycles: %d, pc %08x", ret_cycles, sh2c->pc);
 #if (DRC_DEBUG & 8)
   if (lastcnt)
     dbg(8, "= %csh2 enter %08x %p (%d times), c=%d", sh2c->is_slave?'s':'m',
-      lastpc, lastblock, lastcnt, (signed int)sh2c->sr >> 12);
+      lastpc, lastblock, lastcnt, SH2_DRC_CYCLES(sh2c->sr));
 #endif
 
   sh2c->sr &= 0x3f3;
-  return ret_cycles+1;
+  // remaining cycles, 0 or negative when the last block overshot
+  return ret_cycles;
 }
 
 static void block_stats(void)
@@ -5905,6 +6047,8 @@ void sh2_drc_flush_all(void)
   if (block_tables[0] == NULL)
     return;
 
+  plat_drc_jit_protect(1); // block orphaning patches jumps
+
   backtrace();
   state_dump();
   block_stats();
@@ -5914,6 +6058,51 @@ void sh2_drc_flush_all(void)
   dr_flush_tcache(1);
   dr_flush_tcache(2);
   Pico32x.emu_flags &= ~P32XF_DRC_ROM_C;
+  plat_drc_jit_protect(0); // tcache is executable again
+}
+
+// does [a, a+size) overlap [start, end)? rom also reaches the sh2 through the
+// cache-through alias 0x20000000 higher up, and code can be built from both.
+static int dr_range_hit(u32 a, u32 size, u32 start, u32 end)
+{
+  if (size == 0)
+    return 0;
+  return (a < end && a + size > start)
+      || (a + 0x20000000 < end && a + 0x20000000 + size > start);
+}
+
+// Drop the code compiled from [addr, addr+size) so that it is rebuilt from
+// whatever is mapped there now. Used when only part of a map changes, a full
+// sh2_drc_flush_all() would throw away code that is still valid.
+void sh2_drc_flush_range(u32 addr, u32 size)
+{
+  struct block_desc *bd;
+  u32 end = addr + size;
+  int i;
+
+  if (block_tables[0] == NULL || size == 0)
+    return;
+
+  plat_drc_jit_protect(1); // block orphaning patches jumps
+
+  for (i = block_ring[0].first; i != block_ring[0].next;
+       i = (i + 1) % block_ring[0].size) {
+    bd = &block_tables[0][i];
+    if (bd->addr == 0 || bd->entry_count == 0)
+      continue;
+    if (dr_range_hit(bd->addr, bd->size, addr, end) ||
+        dr_range_hit(bd->addr_lit, bd->size_lit, addr, end))
+      dr_rm_block_entry(bd, 0, 0, 1);
+  }
+
+  // the branch and return caches outlive the blocks they point to
+  memset32(sh2s[0].branch_cache, -1, sizeof(sh2s[0].branch_cache) / 4);
+  memset32(sh2s[1].branch_cache, -1, sizeof(sh2s[0].branch_cache) / 4);
+  memset32(sh2s[0].rts_cache, -1, sizeof(sh2s[0].rts_cache) / 4);
+  memset32(sh2s[1].rts_cache, -1, sizeof(sh2s[0].rts_cache) / 4);
+  sh2s[0].rts_cache_idx = sh2s[1].rts_cache_idx = 0;
+
+  plat_drc_jit_protect(0); // tcache is executable again
 }
 
 void sh2_drc_mem_setup(SH2 *sh2)
@@ -5927,6 +6116,7 @@ int sh2_drc_init(SH2 *sh2)
 {
   int i;
 
+  plat_drc_jit_protect(1); // helper functions are generated below
   if (block_tables[0] == NULL)
   {
     for (i = 0; i < TCACHE_BUFFERS; i++) {
@@ -5997,6 +6187,8 @@ int sh2_drc_init(SH2 *sh2)
   memset(sh2->branch_cache, -1, sizeof(sh2->branch_cache));
   memset(sh2->rts_cache, -1, sizeof(sh2->rts_cache));
   sh2->rts_cache_idx = 0;
+
+  plat_drc_jit_protect(0); // tcache is executable again
 
   return 0;
 

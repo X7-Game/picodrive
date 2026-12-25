@@ -177,8 +177,12 @@ static void dmac_trigger(SH2 *sh2, struct dma_chan *chan)
   // we do multiple of 4 words to avoid messing up alignment
   if ((chan->sar & ~0x20000000) == 0x00004012) {
     if (Pico32x.dmac0_fifo_ptr && (Pico32x.dmac0_fifo_ptr & 3) == 0) {
-      elprintf(EL_32XP, "68k -> sh2 DMA");
-      p32x_dreq0_trigger();
+      // DREQ0 serves both DMACs, sync peer before its DMA can raise an irq
+      p32x_sync_other_sh2(sh2, sh2_cycles_done_m68k(sh2));
+      if (Pico32x.dmac0_fifo_ptr && (Pico32x.dmac0_fifo_ptr & 3) == 0) {
+        elprintf(EL_32XP, "68k -> sh2 DMA");
+        p32x_dreq0_trigger();
+      }
     }
     return;
   }
@@ -197,20 +201,30 @@ static void dmac_trigger(SH2 *sh2, struct dma_chan *chan)
 static u32 timer_tick_shift[2];
 static u32 timer_last_cycle[2];
 
+static void p32x_timer_set_shift(SH2 *sh2)
+{
+  int tmp, i = sh2->is_slave;
+
+  if (!(PREG8(sh2->peri_regs, 0x80) & 0x20)) // TME
+    return;
+
+  // SH2 timer step
+  tmp = PREG8(sh2->peri_regs, 0x80) & 7;
+
+  // Sclk cycles per timer tick
+  if (tmp >= 6) tmp++;
+  if (tmp) tmp += 5;
+  else tmp = 1;
+  timer_tick_shift[i] = tmp;
+  elprintf(EL_32XP, "WDT cycles[%d] = %d", i, 1 << tmp);
+}
+
 void p32x_timer_recalc(SH2 *sh2)
 {
   int tmp, i = sh2->is_slave;
 
   if (PREG8(sh2->peri_regs, 0x80) & 0x20) { // TME
-    // SH2 timer step
-    tmp = PREG8(sh2->peri_regs, 0x80) & 7;
-
-    // Sclk cycles per timer tick
-    if (tmp >= 6) tmp++;
-    if (tmp) tmp += 5;
-    else tmp = 1;
-    timer_tick_shift[i] = tmp;
-    elprintf(EL_32XP, "WDT cycles[%d] = %d", i, 1 << tmp);
+    p32x_timer_set_shift(sh2);
 
     tmp = (1 << timer_tick_shift[i]) - Pico32x.wdt_cycle[i]; // current tick
     if (tmp < 0) tmp = 0; // in case of invalid tick cycle data
@@ -279,9 +293,13 @@ void sh2_peripheral_reset(SH2 *sh2)
 
 void sh2_peripheral_state_loaded(void)
 {
+  // the pending event times are part of the state and were just loaded, so
+  // only recompute the timer base cycle and tick shift here. rescheduling
+  // from the counters would round the event time by a cycle or two and the
+  // loaded run would no longer match the one that was saved.
   timer_last_cycle[0] = timer_last_cycle[1] = Pico.t.m68c_aim;
-  p32x_timer_recalc(&msh2);
-  p32x_timer_recalc(&ssh2);
+  p32x_timer_set_shift(&msh2);
+  p32x_timer_set_shift(&ssh2);
 }
 
 // ------------------------------------------------------------------
@@ -293,7 +311,6 @@ u32 REGPARM(2) sh2_peripheral_read8(u32 a, SH2 *sh2)
   u8 *r = (void *)sh2->peri_regs;
   u32 d;
 
-  DRC_SAVE_SR(sh2);
   a &= 0x1ff;
   if (a == 0x81)
     p32x_timer_do(sh2, sh2_cycles_done_m68k(sh2));
@@ -305,7 +322,6 @@ u32 REGPARM(2) sh2_peripheral_read8(u32 a, SH2 *sh2)
     // abused as comm area
     p32x_sh2_poll_detect(a, sh2, SH2_STATE_CPOLL, 3);
   }
-  DRC_RESTORE_SR(sh2);
   return d;
 }
 
@@ -314,7 +330,6 @@ u32 REGPARM(2) sh2_peripheral_read16(u32 a, SH2 *sh2)
   u16 *r = (void *)sh2->peri_regs;
   u32 d;
 
-  DRC_SAVE_SR(sh2);
   a &= 0x1fe;
   if (a == 0x80)
     p32x_timer_do(sh2, sh2_cycles_done_m68k(sh2));
@@ -326,7 +341,6 @@ u32 REGPARM(2) sh2_peripheral_read16(u32 a, SH2 *sh2)
     // abused as comm area
     p32x_sh2_poll_detect(a, sh2, SH2_STATE_CPOLL, 3);
   }
-  DRC_RESTORE_SR(sh2);
   return d;
 }
 
@@ -334,7 +348,6 @@ u32 REGPARM(2) sh2_peripheral_read32(u32 a, SH2 *sh2)
 {
   u32 d;
 
-  DRC_SAVE_SR(sh2);
   a &= 0x1fc;
   if (a == 0x80)
     p32x_timer_do(sh2, sh2_cycles_done_m68k(sh2));
@@ -349,7 +362,6 @@ u32 REGPARM(2) sh2_peripheral_read32(u32 a, SH2 *sh2)
     // abused as comm area
     p32x_sh2_poll_detect(a, sh2, SH2_STATE_CPOLL, 3);
   }
-  DRC_RESTORE_SR(sh2);
   return d;
 }
 
@@ -363,6 +375,10 @@ static void sci_trigger(SH2 *sh2, u8 *r)
     return;
 
   oregs = (u8 *)sh2->other_sh2->peri_regs;
+
+  // sync peer before updating its SCI RX state or queueing its irq; its
+  // receiver enable can change during the sync
+  p32x_sync_other_sh2(sh2, sh2_cycles_done_m68k(sh2));
   if (!(PREG8(oregs, 2) & 0x10))
     return; // receiver not enabled
 
@@ -395,7 +411,6 @@ void REGPARM(3) sh2_peripheral_write8(u32 a, u32 d, SH2 *sh2)
   u8 *r = (void *)sh2->peri_regs;
   u8 old;
 
-  DRC_SAVE_SR(sh2);
   elprintf_sh2(sh2, EL_32XP, "peri w8  [%08x]       %02x @%06x",
     a, d, sh2_pc(sh2));
 
@@ -435,14 +450,12 @@ void REGPARM(3) sh2_peripheral_write8(u32 a, u32 d, SH2 *sh2)
     if ((a & 0x1c0) == 0x140)
       p32x_sh2_poll_event(a, sh2, SH2_STATE_CPOLL, SekCyclesDone());
   }
-  DRC_RESTORE_SR(sh2);
 }
 
 void REGPARM(3) sh2_peripheral_write16(u32 a, u32 d, SH2 *sh2)
 {
   u16 *r = (void *)sh2->peri_regs;
 
-  DRC_SAVE_SR(sh2);
   elprintf_sh2(sh2, EL_32XP, "peri w16 [%08x]     %04x @%06x",
     a, d, sh2_pc(sh2));
 
@@ -469,7 +482,6 @@ void REGPARM(3) sh2_peripheral_write16(u32 a, u32 d, SH2 *sh2)
     if ((a & 0x1c0) == 0x140)
       p32x_sh2_poll_event(a, sh2, SH2_STATE_CPOLL, SekCyclesDone());
   }
-  DRC_RESTORE_SR(sh2);
 }
 
 void REGPARM(3) sh2_peripheral_write32(u32 a, u32 d, SH2 *sh2)
@@ -478,7 +490,6 @@ void REGPARM(3) sh2_peripheral_write32(u32 a, u32 d, SH2 *sh2)
   u32 old;
   struct dmac *dmac;
 
-  DRC_SAVE_SR(sh2);
   elprintf_sh2(sh2, EL_32XP, "peri w32 [%08x] %08x @%06x",
     a, d, sh2_pc(sh2));
 
@@ -538,8 +549,6 @@ void REGPARM(3) sh2_peripheral_write32(u32 a, u32 d, SH2 *sh2)
       if ((a & 0x1c0) == 0x140)
         p32x_sh2_poll_event(a, sh2, SH2_STATE_CPOLL, SekCyclesDone());
   }
-
-  DRC_RESTORE_SR(sh2);
 }
 
 /* 32X specific */

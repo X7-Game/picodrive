@@ -293,7 +293,7 @@ enum { RB_SRL=0, RB_ROTR=1 };
 // XXX: tcache_ptr type for SVP and SH2 compilers differs..
 #define EMIT_PTR(ptr, x) \
 	do { \
-		*(u32 *)(ptr) = x; \
+		*(u32 *)emith_code_rw(ptr) = x; \
 		ptr = (void *)((u8 *)(ptr) + sizeof(u32)); \
 	} while (0)
 
@@ -844,10 +844,10 @@ static void emith_pool_commit(int jumpover)
 		exit(1);
 	}
 	// copy pool and adjust addresses in insns accessing the pool
-	memcpy(pool, literal_pool, sz);
+	memcpy(emith_code_rw(pool), literal_pool, sz);
 	for (i = 0; i < literal_iindex; i++) {
-		u32 *pi = literal_insn[i];
-		*pi = (*pi & 0xffff0000) | (u16)(*pi + ((u8 *)pool - (u8 *)pi));
+		u32 *pi = literal_insn[i], *pw = emith_code_rw(pi);
+		*pw = (*pw & 0xffff0000) | (u16)(*pw + ((u8 *)pool - (u8 *)pi));
 	}
 	// count pool constants as insns for statistics
 	for (i = 0; i < literal_pindex * sizeof(uintptr_t)/sizeof(u32); i++)
@@ -1544,8 +1544,14 @@ static int emith_cond_check(int cond, int *r)
 	emith_call_reg(CR); \
 } while (0)
 
+// NB: emith_move_ptr_imm() builds 64 bit constants with a bltzal that clobbers
+// LR, so a tail jump parks the caller's LR in RET_REG first. The args are
+// already in a0-a3 and the sequence only writes the target reg and LR.
 #define emith_abijump(target) do { \
+	uintptr_t target_ = (uintptr_t)(target); \
+	if ((s32)target_ != target_) emith_move_r_r(RET_REG, LR); \
 	emith_move_r_ptr_imm(CR, target); \
+	if ((s32)target_ != target_) emith_move_r_r(LR, RET_REG); \
 	emith_branch(MIPS_JR(CR)); \
 } while (0)
 #define emith_abijump_reg(r) do { \
@@ -1624,7 +1630,7 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
 	"3:	" : "+r"(base), "+r"(end), "=r"(step), "=r"(tmp) :: "$31");
 }
 #else
-#define host_instructions_updated(base, end, force) __builtin___clear_cache(base, end)
+#define host_instructions_updated(base, end, force) __builtin___clear_cache((char *)(base), (char *)(end))
 #endif
 
 // SH2 drc specific
@@ -1665,6 +1671,171 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
 	emith_move_r_r_ptr(6, CONTEXT_REG); /* arg2 */ \
 	emith_abijump_reg(CR); \
 } while (0)
+
+#ifdef SH2_FAST_MAP
+// The helpers for memory accesses of SH2 code. What games do most is done right
+// here: reads from memory, and writes to the frame buffer, and to SDRAM and the
+// data array if there's no code and nobody waits for a change.
+#define MIPS_LX(op, rd, rs, rt)	/* rd = @(rs+rt) */ \
+	MIPS_OP3_REG(012, op, rd, rs, rt)
+#define MIPS_LWX(rd, rs, rt)	MIPS_LX(0, rd, rs, rt)
+#define MIPS_LHX(rd, rs, rt)	MIPS_LX(4, rd, rs, rt)
+#define MIPS_CMPU_EQ_QB(rs, rt)		/* ccond = (rs == rt), 4 bytes */ \
+	MIPS_OP3_REG(021, 0, _, rs, rt)
+#define MIPS_PICK_QB(rd, rs, rt)	/* rd = ccond ? rs : rt, 4 bytes */ \
+	MIPS_OP3_REG(021, 3, rd, rs, rt)
+
+// these are in the right order, delay slots included
+#define EMIT_RAW(op)	EMIT_PTR(tcache_ptr, op)
+// forward branches: LABEL_AT() completes it
+#define EMIT_RAW_B(l, cond, rs, rt) do { \
+	l = (u32 *)tcache_ptr; \
+	EMIT_RAW(MIPS_BCOND((cond), rs, rt, 0)); \
+} while (0)
+#define LABEL_AT(l) \
+	*(u32 *)emith_code_rw(l) |= ((u32 *)tcache_ptr - (l) - 1) & 0xffff
+
+// v0 = @(a0)
+static __inline__ void emith_sh2_fast_read(int size)
+{
+	enum { V0 = 2, A0 = 4, A1, A2, A3, T7 = 15 };
+	int offs = offsetof(SH2, fast_map);
+	u32 *l;
+
+	EMIT_RAW(MIPS_LSR_IMM(A3, A0, 21));
+	EMIT_RAW(MIPS_INS_IMM(A3, Z0, 0, 4));
+	EMIT_RAW(MIPS_ADD_REG(A3, A3, CONTEXT_REG));
+	EMIT_RAW(MIPS_LW(A2, A3, offs));
+	EMIT_RAW(MIPS_LW(A3, A3, offs + 4 + 4*size));
+	EMIT_RAW_B(l, MIPS_BLT, A3, RT_BLTZ);
+	EMIT_RAW(MIPS_AND_REG(T7, A0, A3));
+	switch (size) {
+	case 0:
+		EMIT_RAW(MIPS_XOR_IMM(T7, T7, 1));
+		EMIT_RAW(MIPS_ADD_REG(T7, T7, A2));
+		EMIT_RAW(MIPS_JR(LR));
+		EMIT_RAW(MIPS_LB(V0, T7, 0));
+		break;
+	case 1:
+		EMIT_RAW(MIPS_JR(LR));
+		EMIT_RAW(MIPS_LHX(V0, A2, T7));
+		break;
+	case 2:
+		EMIT_RAW(MIPS_LWX(V0, A2, T7));
+		EMIT_RAW(MIPS_JR(LR));
+		EMIT_RAW(MIPS_ROR_IMM(V0, V0, 16));
+		break;
+	}
+	// not memory
+	LABEL_AT(l);
+	EMIT_RAW(MIPS_EXT_IMM(CR, A3, 0, 31));
+	EMIT_RAW(MIPS_JR(CR));
+	EMIT_RAW(MIPS_MOVE_REG(A1, CONTEXT_REG));
+}
+
+// @(a0) = a1
+static __inline__ void emith_sh2_fast_write(int size)
+{
+	enum { A0 = 4, A1, A2, A3, T0, T1, T2, T3, T4 };
+	static const int tab[3] = { offsetof(SH2, write8_tab),
+		offsetof(SH2, write16_tab), offsetof(SH2, write32_tab) };
+	const u32 op = (size == 0 ? OP_SB : size == 1 ? OP_SH : OP_SW);
+	const int d = (size == 2 ? T4 : A1);	// data in host order
+	u32 *l_dram, *l_da, *l_other, *l_any, *l_code, *l_code_da, *l_over = NULL;
+
+// rt = offset of address A0 in a piece of memory of 2^bits
+#define EMIT_OFFSET(rt, bits) do { \
+	EMIT_RAW(MIPS_EXT_IMM(rt, A0, 0, bits)); \
+	if (size == 0)	EMIT_RAW(MIPS_XOR_IMM(rt, rt, 1)); \
+	else		EMIT_RAW(MIPS_INS_IMM(rt, Z0, 0, size)); \
+} while (0)
+#define EMIT_DATA() \
+	if (size == 2)	EMIT_RAW(MIPS_ROR_IMM(T4, A1, 16))
+
+	EMIT_RAW(MIPS_LSR_IMM(A3, A0, 25));
+	EMIT_RAW(MIPS_AND_IMM(A2, A3, 0x6f)); // cached or not
+	EMIT_RAW(MIPS_XOR_IMM(T0, A2, 0x06/2));
+	EMIT_RAW_B(l_dram, MIPS_BNE, T0, Z0);
+	EMIT_RAW(MIPS_XOR_IMM(T0, A2, 0x04/2));
+
+	// SDRAM
+	EMIT_OFFSET(T1, 18);
+	EMIT_RAW(MIPS_LSR_IMM(T2, T1, SH2_DRCBLK_ANY_SHIFT));
+	EMIT_RAW(MIPS_ADD_REG(T2, T2, CONTEXT_REG));
+	EMIT_RAW(MIPS_LBU(T2, T2, offsetof(SH2, drcblk_any)));
+	EMIT_RAW(MIPS_LW(T3, CONTEXT_REG, offsetof(SH2, p_sdram)));
+	EMIT_DATA();
+	EMIT_RAW_B(l_any, MIPS_BNE, T2, Z0);
+	EMIT_RAW(MIPS_ADD_REG(T3, T3, T1));
+	EMIT_RAW(MIPS_JR(LR));
+	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
+
+	// there's something nearby, but is it right here?
+	LABEL_AT(l_any);
+	EMIT_RAW(MIPS_LW(T2, CONTEXT_REG, offsetof(SH2, p_drcblk_ram)));
+	EMIT_RAW(MIPS_LSR_IMM(T1, T1, SH2_DRCBLK_RAM_SHIFT));
+	EMIT_RAW(MIPS_ADD_REG(T2, T2, T1));
+	EMIT_RAW(MIPS_OP_IMM(size == 2 ? OP_LHU : OP_LBU, T2, T2, 0));
+	EMIT_RAW_B(l_code, MIPS_BNE, T2, Z0);
+	EMIT_RAW(MIPS_NOP);
+	EMIT_RAW(MIPS_JR(LR));
+	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
+
+	// frame buffer
+	LABEL_AT(l_dram);
+	EMIT_RAW_B(l_da, MIPS_BNE, T0, Z0);
+	EMIT_RAW(MIPS_XOR_IMM(T0, A3, 0xc0/2));
+	EMIT_RAW(MIPS_LW(T3, CONTEXT_REG, offsetof(SH2, p_dram)));
+	EMIT_OFFSET(T1, 17);
+	if (size == 0)	// 0 isn't written
+		EMIT_RAW(MIPS_AND_IMM(T2, A1, 0xff));
+	else		// in the overwrite image, bytes with 0 aren't written
+		EMIT_RAW(MIPS_EXT_IMM(T2, A0, 17, 1));
+	EMIT_DATA();
+	EMIT_RAW_B(l_over, size == 0 ? MIPS_BEQ : MIPS_BNE, T2, Z0);
+	EMIT_RAW(MIPS_ADD_REG(T3, T3, T1));
+	EMIT_RAW(MIPS_JR(LR));
+	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
+	LABEL_AT(l_over);
+	if (size != 0) {
+		EMIT_RAW(MIPS_OP_IMM(size == 1 ? OP_LHU : OP_LW, T2, T3, 0));
+		EMIT_RAW(MIPS_CMPU_EQ_QB(d, Z0));
+		EMIT_RAW(MIPS_PICK_QB(d, T2, d));
+	}
+	EMIT_RAW(MIPS_JR(LR));
+	if (size != 0)
+		EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
+	else
+		EMIT_RAW(MIPS_NOP);
+
+	// data array
+	LABEL_AT(l_da);
+	EMIT_RAW_B(l_other, MIPS_BNE, T0, Z0);
+	EMIT_RAW(MIPS_LW(T2, CONTEXT_REG, offsetof(SH2, p_drcblk_da)));
+	EMIT_OFFSET(T1, 12);
+	EMIT_RAW(MIPS_LSR_IMM(T3, T1, SH2_DRCBLK_DA_SHIFT));
+	EMIT_RAW(MIPS_ADD_REG(T2, T2, T3));
+	EMIT_RAW(MIPS_OP_IMM(size == 2 ? OP_LHU : OP_LBU, T2, T2, 0));
+	EMIT_DATA();
+	EMIT_RAW_B(l_code_da, MIPS_BNE, T2, Z0);
+	EMIT_RAW(MIPS_ADD_REG(T3, T1, CONTEXT_REG));
+	EMIT_RAW(MIPS_JR(LR));
+	EMIT_RAW(MIPS_OP_IMM(op, d, T3, offsetof(SH2, data_array)));
+
+	// anything else, and if there's code
+	LABEL_AT(l_other);
+	LABEL_AT(l_code);
+	LABEL_AT(l_code_da);
+	EMIT_RAW(MIPS_LW(A2, CONTEXT_REG, tab[size]));
+	EMIT_RAW(MIPS_LSL_IMM(A3, A3, 2));
+	EMIT_RAW(MIPS_ADD_REG(A2, A2, A3));
+	EMIT_RAW(MIPS_LW(CR, A2, 0));
+	EMIT_RAW(MIPS_JR(CR));
+	EMIT_RAW(MIPS_MOVE_REG(A2, CONTEXT_REG));
+#undef EMIT_OFFSET
+#undef EMIT_DATA
+}
+#endif
 
 #define emith_sh2_delay_loop(cycles, reg) do {			\
 	int sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);	\
@@ -1713,18 +1884,20 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
  */
 #define emith_sh2_div1_step(rn, rm, sr) do {      \
 	int t_ = rcache_get_tmp();                \
+	int rm_ = (rn == rm) ? t_ : rm; /* Rm == shifted Rn */ \
 	emith_and_r_r_imm(AT, sr, T);             \
 	emith_lsr(FC, rn, 31); /*Rn = (Rn<<1)+T*/ \
 	emith_lsl(t_, rn, 1);                     \
 	emith_or_r_r(t_, AT);                     \
+	/* Rm is the shifted Rn above when aliased */\
 	emith_or_r_imm(sr, T); /* T = !carry */   \
 	emith_eor_r_r(sr, FC);                    \
 	emith_tst_r_imm(sr, Q);  /* if (Q ^ M) */ \
 	EMITH_JMP3_START(DCOND_EQ);               \
-	emith_add_r_r_r(rn, t_, rm);              \
+	emith_add_r_r_r(rn, t_, rm_);             \
 	EMIT(MIPS_SLTU_REG(FC, rn, t_));          \
 	EMITH_JMP3_MID(DCOND_EQ);                 \
-	emith_sub_r_r_r(rn, t_, rm);              \
+	emith_sub_r_r_r(rn, t_, rm_);             \
 	EMIT(MIPS_SLTU_REG(FC, t_, rn));          \
 	EMITH_JMP3_END();                         \
 	emith_eor_r_r(sr, FC); /* T ^= carry */   \
@@ -1815,10 +1988,15 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
 #define emith_invert_cond(cond) \
 	((cond) ^ 1)
 
+#if __mips_isa_rev >= 2
+#define emith_clr_t_cond(sr) \
+	((void)sr)	// emith_set_t_cond replaces it
+#else
 static void emith_clr_t_cond(int sr)
 {
   emith_bic_r_imm(sr, T);
 }
+#endif
 
 static void emith_set_t_cond(int sr, int cond)
 {
@@ -1842,6 +2020,10 @@ static void emith_set_t_cond(int sr, int cond)
     if (r == Z0) {
       if (b == MIPS_BEQ || b == MIPS_BLE || b == MIPS_BGE)
         emith_or_r_imm(sr, T);
+#if __mips_isa_rev >= 2
+      else
+        EMIT(MIPS_INS_IMM(sr, Z0, 0, 1));
+#endif
       return;
     } else if (r == FC)
       val++, inv = (b == MIPS_BEQ);
@@ -1863,12 +2045,23 @@ static void emith_set_t_cond(int sr, int cond)
                   EMIT(MIPS_SLTU_REG(AT,Z0,AT)); r=AT; val++; break;
       }
   }
+#if __mips_isa_rev >= 2
+  if (val) {
+    if (inv) {
+      EMIT(MIPS_XOR_IMM(AT, r, 1)); r=AT;
+    }
+    EMIT(MIPS_INS_IMM(sr, r, 0, 1));
+    return;
+  }
+  EMIT(MIPS_INS_IMM(sr, Z0, 0, 1));
+#else
   if (val) {
     emith_or_r_r(sr, r);
     if (inv)
       emith_eor_r_imm(sr, T);
     return;
   }
+#endif
 
   // can't obtain result directly, use presumably slower jump !cond + or sr,T
   b = emith_invert_branch(b);

@@ -104,7 +104,7 @@ asm_32xmemory ?= 1
 else
 use_fame ?= 1
 use_cz80 ?= 1
-ifneq (,$(filter x86% i386% i686% mips% aarch% riscv% powerpc% ppc%, $(ARCH)))
+ifneq (,$(filter x86% i386% i686% mips% aarch% arm64% riscv% powerpc% ppc%, $(ARCH)))
 use_sh2drc ?= 1
 endif
 endif
@@ -174,18 +174,19 @@ PLATFORM := generic
 endif
 ifeq ("$(PLATFORM)",$(filter "$(PLATFORM)","rpi1" "rpi2"))
 CFLAGS += -DHAVE_GLES -DEGL_NO_X11 -DSDL_BUFFER_3X -DSDL_REDRAW_EVT
-OBJS += platform/linux/emu.o platform/linux/blit.o # FIXME
+OBJS += platform/linux/plat.o platform/linux/emu.o platform/linux/blit.o # FIXME
 OBJS += platform/common/plat_sdl.o platform/common/inputmap_kbd.o
 OBJS += platform/libpicofe/plat_sdl.o platform/libpicofe/in_sdl.o
 OBJS += platform/libpicofe/linux/plat.o
 USE_FRONTEND = 1
 endif
-ifeq "$(PLATFORM)" "generic"
+# macOS builds the generic SDL frontend, just without the zip packaging above
+ifneq (,$(filter generic osx,$(PLATFORM)))
 ifeq "$(HAVE_GLES)" "1"
 CFLAGS += -DHAVE_GLES -DEGL_NO_X11
 endif
 CFLAGS += -DSDL_OVERLAY_2X -DSDL_BUFFER_3X -DSDL_REDRAW_EVT
-OBJS += platform/linux/emu.o platform/linux/blit.o # FIXME
+OBJS += platform/linux/plat.o platform/linux/emu.o platform/linux/blit.o # FIXME
 ifeq "$(use_inputmap)" "1"
 OBJS += platform/common/plat_sdl.o platform/opendingux/inputmap.o
 else
@@ -248,10 +249,19 @@ OBJS += platform/ps2/emu.o
 OBJS += platform/ps2/in_ps2.o
 USE_FRONTEND = 1
 endif
+ifeq "$(PLATFORM)" "3ds"
+TARGET = PicoDrive.elf
+OBJS += platform/3ds/plat.o platform/3ds/emu.o platform/3ds/utils.o
+OBJS += platform/3ds/vsh_shbin.o
+OBJS += platform/libpicofe/3ds/plat.o platform/libpicofe/3ds/in_3ds.o
+LDLIBS += -lctru -lm
+USE_FRONTEND = 1
+NOT_LINUX = 1
+endif
 ifeq "$(PLATFORM)" "win32"
 CFLAGS += -DSDL_OVERLAY_2X -DSDL_BUFFER_3X -DSDL_REDRAW_EVT
 OBJS += platform/win32/plat.o
-OBJS += platform/linux/emu.o platform/linux/blit.o # FIXME
+OBJS += platform/linux/plat.o platform/linux/emu.o platform/linux/blit.o # FIXME
 OBJS += platform/common/plat_sdl.o platform/common/inputmap_kbd.o
 OBJS += platform/libpicofe/plat_sdl.o platform/libpicofe/in_sdl.o
 USE_FRONTEND = 1
@@ -313,8 +323,12 @@ ifneq ($(findstring sdl,$(SOUND_DRIVERS)),)
 platform/libpicofe/sndout.o: CFLAGS += -DHAVE_SDL
 OBJS += platform/libpicofe/sndout_sdl.o
 endif
+ifneq ($(findstring 3ds,$(SOUND_DRIVERS)),)
+platform/libpicofe/sndout.o: CFLAGS += -DHAVE_3DS
+OBJS += platform/libpicofe/3ds/sndout_3ds.o
+endif
 
-ifeq "$(ARCH)" "arm"
+ifeq "$(ARCH)$(NOT_LINUX)" "arm"
 OBJS += platform/libpicofe/arm_linux.o
 endif
 
@@ -439,6 +453,29 @@ include $(PSPSDK)/lib/build.mak
 # TODO image generation
 endif
 
+ifeq "$(PLATFORM)" "3ds"
+TOOLS_3DS = $(DEVKITPRO)/tools/bin
+all: PicoDrive.3dsx
+
+platform/3ds/vsh.shbin: platform/3ds/vsh.v.pica
+	$(TOOLS_3DS)/picasso -o $@ $<
+
+platform/3ds/vsh_shbin.o: platform/3ds/vsh.shbin
+	$(TOOLS_3DS)/bin2s -a 4 $< > $(@:.o=.s)
+	$(CC) $(CFLAGS) -c $(@:.o=.s) -o $@
+
+PicoDrive.smdh: platform/3ds/icon.png
+	$(TOOLS_3DS)/smdhtool --create "PicoDrive" "Mega Drive/Genesis emulator" \
+		"notaz, irixxxx" $< $@
+
+PicoDrive.3dsx: $(TARGET) PicoDrive.smdh
+	$(TOOLS_3DS)/3dsxtool $< $@ --smdh=PicoDrive.smdh
+
+clean: clean_3ds
+clean_3ds:
+	$(RM) PicoDrive.3dsx PicoDrive.smdh platform/3ds/vsh.shbin platform/3ds/vsh_shbin.s
+endif
+
 pprof: platform/linux/pprof.c
 	$(CC) $(CFLAGS) -O2 -ggdb -DPPROF -DPPROF_TOOL -I../../ -I. $^ -o $@ $(LDFLAGS) $(LDLIBS)
 
@@ -465,11 +502,14 @@ pico/cd/LC89510.o: CFLAGS += -fno-strict-aliasing
 pico/cd/gfx_cd.o: CFLAGS += -fno-strict-aliasing
 ifeq (1,$(use_sh2drc))
 ifneq (,$(findstring -flto,$(CFLAGS)))
-# if using the DRC, memory and sh2soc directly use the DRC register for SH2 SR
+# if using the DRC, some files directly use the DRC register for SH2 SR
 # to avoid saving and reloading it. However, this collides with the use of LTO.
 pico/32x/memory.o: CFLAGS += -fno-lto
 pico/32x/sh2soc.o: CFLAGS += -fno-lto
+pico/32x/32x.o: CFLAGS += -fno-lto
+pico/32x/pwm.o: CFLAGS += -fno-lto
 cpu/sh2/compiler.o: CFLAGS += -fno-lto
+cpu/sh2/sh2.o: CFLAGS += -fno-lto
 endif
 ifneq (,$(filter mips64%, $(ARCH))$(filter %mips32r2, $(CFLAGS)))
 CFLAGS += -DMIPS_USE_SYNCI # mips32r2 clear_cache uses SYNCI instead of a syscall

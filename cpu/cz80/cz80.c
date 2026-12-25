@@ -68,6 +68,10 @@ static UINT8 ALIGN_DATA SZHV_dec[256];
 #if CZ80_BIG_FLAGS_ARRAY
 static UINT8 ALIGN_DATA SZHVC_add[2*256*256];
 static UINT8 ALIGN_DATA SZHVC_sub[2*256*256];
+#elif CZ80_SMALL_FLAGS_ARRAY
+// by bits 4-8 of A ^ operand ^ result, i.e. the carries into bits 4-8
+static UINT8 ALIGN_DATA HVC_add[32];
+static UINT8 ALIGN_DATA HVC_sub[32];
 #endif
 
 
@@ -184,6 +188,17 @@ void Cz80_Init(cz80_struc *CPU)
 	}
 #endif
 
+#if !CZ80_BIG_FLAGS_ARRAY && CZ80_SMALL_FLAGS_ARRAY
+	for (i = 0; i < 32; i++)
+	{
+		HVC_add[i] = 0;
+		if (i & 0x01) HVC_add[i] |= HF;
+		if (i & 0x10) HVC_add[i] |= CF;
+		if (!(i & 0x10) != !(i & 0x08)) HVC_add[i] |= VF;
+		HVC_sub[i] = HVC_add[i] | NF;
+	}
+#endif
+
 	CPU->pzR8[0] = &zB;
 	CPU->pzR8[1] = &zC;
 	CPU->pzR8[2] = &zD;
@@ -196,7 +211,7 @@ void Cz80_Init(cz80_struc *CPU)
 	CPU->pzR16[0] = pzBC;
 	CPU->pzR16[1] = pzDE;
 	CPU->pzR16[2] = pzHL;
-	CPU->pzR16[3] = pzFA;
+	CPU->pzR16[3] = pzAF;
 
 	zIX = zIY = 0xffff;
 
@@ -294,7 +309,7 @@ Cz80_Exec_End:
 		cycles -= CPU->ICount;
 	CPU->ICount = 0;
 #if !CZ80_EMULATE_R_EXACTLY
-	zR = (zR + (cycles >> 2)) & 0x7f;
+	zR += cycles >> 2;
 #endif
 
 	return cycles;
@@ -339,17 +354,17 @@ UINT32 Cz80_Get_Reg(cz80_struc *CPU, INT32 regnum)
 	{
 	case CZ80_PC:   return (CPU->PC - CPU->BasePC);
 	case CZ80_SP:   return zSP;
-	case CZ80_FA:   return zFA;
+	case CZ80_AF:   return zAF;
 	case CZ80_BC:   return zBC;
 	case CZ80_DE:   return zDE;
 	case CZ80_HL:   return zHL;
 	case CZ80_IX:   return zIX;
 	case CZ80_IY:   return zIY;
-	case CZ80_FA2:  return zFA2;
+	case CZ80_AF2:  return zAF2;
 	case CZ80_BC2:  return zBC2;
 	case CZ80_DE2:  return zDE2;
 	case CZ80_HL2:  return zHL2;
-	case CZ80_R:    return zR;
+	case CZ80_R:    return (zR & 0x7f) | zR2;
 	case CZ80_I:    return zI;
 	case CZ80_IM:   return zIM;
 	case CZ80_IFF1: return zIFF1;
@@ -378,17 +393,17 @@ void Cz80_Set_Reg(cz80_struc *CPU, INT32 regnum, UINT32 val)
 		break;
 
 	case CZ80_SP:   zSP = val; break;
-	case CZ80_FA:   zFA = val; break;
+	case CZ80_AF:   zAF = val; break;
 	case CZ80_BC:   zBC = val; break;
 	case CZ80_DE:   zDE = val; break;
 	case CZ80_HL:   zHL = val; break;
 	case CZ80_IX:   zIX = val; break;
 	case CZ80_IY:   zIY = val; break;
-	case CZ80_FA2:  zFA2 = val; break;
+	case CZ80_AF2:  zAF2 = val; break;
 	case CZ80_BC2:  zBC2 = val; break;
 	case CZ80_DE2:  zDE2 = val; break;
 	case CZ80_HL2:  zHL2 = val; break;
-	case CZ80_R:    zR = val; break;
+	case CZ80_R:    zR = val & 0x7f; zR2 = val & 0x80; break;
 	case CZ80_I:    zI = val; break;
 	case CZ80_IM:   zIM = val; break;
 	case CZ80_IFF1: zIFF1 = val ? (1 << 2) : 0; break;

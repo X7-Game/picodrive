@@ -149,11 +149,11 @@ void PicoVideoInit(void)
 }
 
 
-static int linedisabled;    // display disabled on this line
-static int lineenabled;     // display enabled on this line
-static int lineoffset;      // offset at which dis/enable took place
+static int linedisabled = -1; // display disabled on this line
+static int lineenabled = -1;  // display enabled on this line
+static int lineoffset;        // offset at which dis/enable took place
 
-u32 SATaddr, SATmask;       // VRAM addr of sprite attribute table
+u32 SATaddr, SATmask;         // VRAM addr of sprite attribute table
 
 int (*PicoDmaHook)(u32 source, int len, unsigned short **base, u32 *mask) = NULL;
 
@@ -186,6 +186,13 @@ int (*PicoDmaHook)(u32 source, int len, unsigned short **base, u32 *mask) = NULL
  * FIFOWrite pushes writes to the transfer queue. If it's a blocking write, 68k
  * is blocked if more than 4 FIFO writes are pending.
  * FIFORead executes a 68k read. 68k is blocked until the next transfer slot.
+ *
+ * NB the 68k cores bill an instruction's base cycles after its memory handlers
+ * return, so a VDP port access is stamped at the start-of-instruction cycle
+ * instead of the exact bus cycle. All FIFO timing here is therefore measured
+ * from that early clock, consistent with the rest of the core. That may lead
+ * to inaccuracy in some cases, e.g. the DMA speed test ROM reads a bit higher
+ * byte counts.
  */
 
 // NB code assumes fifo_* arrays have size 2^n
@@ -200,6 +207,7 @@ static struct VdpFIFO {
 
   unsigned short fifo_slot;   // last executed slot in current scanline
   unsigned short fifo_maxslot;// #slots in scanline
+  int fifo_lostslots;         // refresh slots lost for word DMA
 
   const unsigned short *fifo_cyc2sl;
   const unsigned short *fifo_sl2cyc;
@@ -213,6 +221,18 @@ enum { FQ_BYTE = 1, FQ_BGDMA = 2, FQ_FGDMA = 4 }; // queue flags, NB: BYTE = 1!
 // happen if the last op is a blocking acess to VDP, or for exceptions (e.g.irq)
 #define Cyc2Sl(vf,lc)   ((vf)->fifo_cyc2sl[(lc)/clkdiv])
 #define Sl2Cyc(vf,sl)   ((vf)->fifo_sl2cyc[sl]*clkdiv)
+
+static inline int FIFOMaxslot(struct VdpFIFO *vf)
+{
+  int maxslot = vf->fifo_maxslot;
+
+  // 1 slot lost after each refresh slot in word DMA while blanking
+  if (vf->fifo_ql &&
+      (vf->fifo_queue[vf->fifo_qx] & (FQ_FGDMA | FQ_BYTE)) == FQ_FGDMA)
+    maxslot -= vf->fifo_lostslots;
+
+  return maxslot;
+}
 
 // do the FIFO math
 static int AdvanceFIFOEntry(struct VdpFIFO *vf, struct PicoVideo *pv, int slots)
@@ -267,13 +287,17 @@ void PicoVideoFIFOSync(int cycles)
 {
   struct VdpFIFO *vf = &VdpFIFO;
   struct PicoVideo *pv = &Pico.video;
+  int max = FIFOMaxslot(vf);
   int slots, done;
 
   // calculate #slots since last executed slot
-  slots = Cyc2Sl(vf, cycles) - vf->fifo_slot;
-  if (slots <= 0 || !vf->fifo_ql) return;
+  slots = Cyc2Sl(vf, cycles);
+  if (slots > max)
+    slots = max;
+  if (slots <= vf->fifo_slot || !vf->fifo_ql) return;
 
   // advance FIFO queue by #done slots
+  slots -= vf->fifo_slot;
   done = slots;
   while (done > 0 && vf->fifo_ql) {
     int l = AdvanceFIFOEntry(vf, pv, done);
@@ -281,7 +305,8 @@ void PicoVideoFIFOSync(int cycles)
     done -= l;
   }
 
-  if (done != slots)
+  // also update state if zero-sized entries just emptied the queue
+  if (done != slots || !vf->fifo_ql)
     SetFIFOState(vf, pv);
 }
 
@@ -293,20 +318,29 @@ static int PicoVideoFIFODrain(int level, int cycles, int bgdma)
   unsigned ocyc = cycles;
   int bd = vf->fifo_queue[vf->fifo_qx] & bgdma;
   int burn = 0;
+  int maxslot;
 
   if (!(vf->fifo_ql && ((vf->fifo_total > level) | bd))) return 0;
 
   // process FIFO entries until low level is reached
-  while (vf->fifo_slot < vf->fifo_maxslot &&
-         vf->fifo_ql && ((vf->fifo_total > level) | bd)) {
+  for (maxslot = FIFOMaxslot(vf); vf->fifo_slot < maxslot && vf->fifo_ql &&
+         ((vf->fifo_total > level) | bd); maxslot = FIFOMaxslot(vf)) {
     int b = vf->fifo_queue[vf->fifo_qx] & FQ_BYTE;
     int c = vf->fifo_queue[vf->fifo_qx] >> 3;
-    int cnt = bd ? c : ((vf->fifo_total-level)<<b) - (c&b);
-    int slot = (c < cnt ? c : cnt) + vf->fifo_slot;
+    int cnt, slot;
 
-    if (slot > vf->fifo_maxslot) {
+    if (c == 0) {
+      // stale/empty queue slot (e.g. after a DMA overlap reset)
+      AdvanceFIFOEntry(vf, pv, 0);
+      bd = vf->fifo_queue[vf->fifo_qx] & bgdma;
+      continue;
+    }
+    cnt = bd ? c : ((vf->fifo_total-level)<<b) - (c&b);
+    slot = (c < cnt ? c : cnt) + vf->fifo_slot;
+
+    if (slot > maxslot) {
       // target slot in later scanline, advance to eol
-      slot = vf->fifo_maxslot;
+      slot = maxslot;
     }
     if (slot > vf->fifo_slot) {
       // advance FIFO to target slot and CPU to cycles at that slot
@@ -342,6 +376,7 @@ static int PicoVideoFIFORead(void)
   if (vf->fifo_ql)
     pv->status |= PVS_CPURD; // target slot is in later scanline
   else {
+    pv->status &= ~PVS_CPURD;
     // use next VDP access slot for reading, block 68k until then
     vf->fifo_slot = Cyc2Sl(vf, lc) + 1;
     burn += Sl2Cyc(vf, vf->fifo_slot) - lc;
@@ -367,8 +402,10 @@ int PicoVideoFIFOWrite(int count, int flags, unsigned sr_mask,unsigned sr_flags)
 
   pv->status = (pv->status & ~sr_mask) | sr_flags;
   vf->fifo_total += count * !(flags & FQ_BGDMA);
-  if (!vf->fifo_ql)
-    vf->fifo_slot = Cyc2Sl(vf, lc+7); // FIFO latency ~3 vdp slots
+  if (!vf->fifo_ql) {
+    int latency = 7; // FIFO latency ~3 vdp slots
+    vf->fifo_slot = Cyc2Sl(vf, lc+latency);
+  }
 
   // determine queue position for entry
   count <<= (flags & FQ_BYTE)+3;
@@ -438,9 +475,21 @@ void PicoVideoFIFOMode(int active, int h40)
   vf->fifo_cyc2sl = vdpcyc2sl[active][h40];
   vf->fifo_sl2cyc = vdpsl2cyc[active][h40];
   vf->fifo_hcounts = vdphcounts[h40];
+  // In blanked display the VDP still performs refresh. Those are already
+  // skipped, but a word-wide 68k->VRAM/CRAM/VSRAM DMA additionally loses
+  // the read slot right after each refresh, so 5/6 slots lost in H32/H40.
+  vf->fifo_lostslots = active ? 0 : (h40 ? sizeof(refslots40) : sizeof(refslots32));
   // recalculate FIFO slot for new mode
   vf->fifo_slot = Cyc2Sl(vf, lc);
-  vf->fifo_maxslot = Cyc2Sl(vf, slcpu);
+  // Cyc2Sl(slcpu) wraps into the next line and yields one slot too many.
+  // slcpu is the exclusive end of the line, so use the last valid cycle.
+  vf->fifo_maxslot = Cyc2Sl(vf, slcpu - 1);
+}
+
+void PicoVideoFrameStart(void)
+{
+  // reset this to avoid draw artifacts in the 1st scanline
+  linedisabled = lineenabled = -1;
 }
 
 // VDP memory rd/wr
@@ -540,7 +589,8 @@ static void DmaSlow(int len, u32 source)
     pvid->type, source, a, len, inc, (pvid->status&SR_VB)||!(pvid->reg[1]&0x40),
     SekCyclesDone(), SekPc);
 
-  SekCyclesBurnRun(PicoVideoFIFOWrite(len, FQ_FGDMA | (pvid->type == 1),
+  // type 1 is VRAM write, type 0 is VRAM read; treat both as byte-wide
+  SekCyclesBurnRun(PicoVideoFIFOWrite(len, FQ_FGDMA | !(pvid->type & ~1),
                               PVS_DMABG, SR_DMA | PVS_CPUWR));
   // short transfers might have been completely conveyed to FIFO, adjust state
   if ((pvid->status & SR_DMA) && VdpFIFO.fifo_total <= 4)
@@ -797,8 +847,11 @@ static NOINLINE void CommandDma(void)
   if (pvid->status & SR_DMA) {
     elprintf(EL_VDPDMA, "Dma overlap, left=%d @ %06x",
              VdpFIFO.fifo_total, SekPc);
+    // discard the old queue completely, including its state flags, so
+    // the new DMA starts from a consistent empty FIFO
+    memset(VdpFIFO.fifo_queue, 0, sizeof(VdpFIFO.fifo_queue));
     VdpFIFO.fifo_total = VdpFIFO.fifo_ql = 0;
-    pvid->status &= ~PVS_DMAFILL;
+    pvid->status &= ~(PVS_DMAFILL | PVS_DMABG | PVS_CPUWR | PVS_CPURD);
   }
 
   len = GetDmaLength();
@@ -863,19 +916,19 @@ void PicoVideoSync(int skip)
     if (unlikely(linedisabled >= 0 && linedisabled <= last)) {
       if (Pico.est.DrawScanline <= linedisabled) {
         int sl = vf->fifo_hcounts[lineoffset/clkdiv];
-        PicoDrawSync(linedisabled, sl ? sl : 1, 0);
+        PicoSyncVideo(linedisabled, sl ? sl : 1, 0);
       }
       linedisabled = -1;
     }
     if (unlikely(lineenabled >= 0 && lineenabled <= last)) {
       if (Pico.est.DrawScanline <= lineenabled) {
         int sl = vf->fifo_hcounts[lineoffset/clkdiv];
-        PicoDrawSync(lineenabled, 0, sl ? sl : 1);
+        PicoSyncVideo(lineenabled, 0, sl ? sl : 1);
       }
       lineenabled = -1;
     }
     if (Pico.est.DrawScanline <= last)
-      PicoDrawSync(last, 0, 0);
+      PicoSyncVideo(last, 0, 0);
   }
   if (skip >= 0)
     Pico.est.rendstatus |= PDRAW_SYNC_NEEDED;
@@ -1227,6 +1280,7 @@ void PicoVideoReset(void)
 
   PicoDrawBgcDMA(NULL, 0, 0, 0, 0);
   PicoVideoFIFOMode(pv->reg[1]&0x40, pv->reg[12]&1);
+  PicoVideoFrameStart();
 }
 
 // Process triggering of the !HL pin at pixel x,y of screen
@@ -1291,6 +1345,12 @@ int PicoVideoSave(void *buf)
   for (i = 0; i < 80; i++, bp += sizeof(u32))
     memcpy(bp, VdpSATCache+2*i, sizeof(u32));
 
+  // X7: the scanline FIFO position comes last, older builds expect the SAT
+  // cache right behind the queue. 4 bytes, to tell it from the other layout.
+  memset(bp, 0, 4);
+  memcpy(bp, &VdpFIFO.fifo_slot, sizeof(VdpFIFO.fifo_slot));
+  bp += 4;
+
   return bp - (u8 *)buf;
 }
 
@@ -1305,12 +1365,25 @@ void PicoVideoLoad(void *buf, int len)
   if (pv->reg[12]&1)
     SATaddr &= ~0x200, SATmask &= ~0x200; // H40, zero lowest SAT bit
 
+  vf->fifo_maxslot = 0;
+  PicoVideoFIFOMode(pv->reg[1]&0x40, pv->reg[12]&1);
+
   if (len) {
     int i;
-    if (len >= offsetof(struct VdpFIFO, fifo_slot))
-      memcpy(&VdpFIFO, buf, offsetof(struct VdpFIFO, fifo_slot));
-    for (i = 0; i < 80; i++)
-      memcpy(VdpSATCache+2*i, buf + offsetof(struct VdpFIFO, fifo_slot) + 4*i, sizeof(u32));
+    int base = offsetof(struct VdpFIFO, fifo_slot);
+    if (len == base + 80*sizeof(u32) + 4) {
+      // X7: scanline FIFO position behind the SAT cache
+      memcpy(&vf->fifo_slot, buf + len - 4, sizeof(vf->fifo_slot));
+      len -= 4;
+    } else if (len >= offsetof(struct VdpFIFO, fifo_maxslot) + 80*sizeof(u32)) {
+      // new: scanline FIFO position is part of the state too
+      base = offsetof(struct VdpFIFO, fifo_maxslot);
+    }
+    if (len >= base)
+      memcpy(&VdpFIFO, buf, base);
+    for (i = 0; i < 80 && len > base; i++, base += sizeof(u32))
+      memcpy(VdpSATCache+2*i, buf + base, sizeof(u32));
+    Pico.est.rendstatus |= PDRAW_DIRTY_SPRITES;
     return;
   }
 
@@ -1338,6 +1411,5 @@ void PicoVideoLoad(void *buf, int len)
     vf->fifo_ql ++;
   }
   PicoVideoCacheSAT(1);
-  vf->fifo_maxslot = 0;
 }
 // vim:shiftwidth=2:ts=2:expandtab

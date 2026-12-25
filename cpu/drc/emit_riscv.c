@@ -270,7 +270,7 @@ enum { F2_ALT=0x20, F2_MULDIV=0x01 };
 // XXX: tcache_ptr type for SVP and SH2 compilers differs..
 #define EMIT_PTR(ptr, x) \
 	do { \
-		*(u32 *)(ptr) = x; \
+		*(u32 *)emith_code_rw(ptr) = x; \
 		ptr = (void *)((u8 *)(ptr) + sizeof(u32)); \
 	} while (0)
 
@@ -677,9 +677,9 @@ static void emith_pool_commit(int jumpover)
 		exit(1);
 	}
 	// copy pool and adjust addresses in insns accessing the pool
-	memcpy(pool, literal_pool, sz);
+	memcpy(emith_code_rw(pool), literal_pool, sz);
 	for (i = 0; i < literal_iindex; i++) {
-		*literal_insn[i] += ((u8 *)pool - (u8 *)literal_insn[i]) << 20;
+		*(u32 *)emith_code_rw(literal_insn[i]) += ((u8 *)pool - (u8 *)literal_insn[i]) << 20;
 	}
 	// count pool constants as insns for statistics
 	for (i = 0; i < literal_pindex * sizeof(uintptr_t)/sizeof(u32); i++)
@@ -1370,7 +1370,7 @@ static int emith_cond_check(int cond, int *r, int *s)
 // emitter ABI stuff
 #define emith_insn_ptr()	((u8 *)tcache_ptr)
 #define	emith_flush()		/**/
-#define host_instructions_updated(base, end, force) __builtin___clear_cache(base, end)
+#define host_instructions_updated(base, end, force) __builtin___clear_cache((char *)(base), (char *)(end))
 #define	emith_update_cache()	/**/
 #define emith_rw_offs_max()	0x7ff
 #define emith_uext_ptr(r)	/**/
@@ -1461,18 +1461,20 @@ static int emith_cond_check(int cond, int *r, int *s)
  */
 #define emith_sh2_div1_step(rn, rm, sr) do {      \
 	int t_ = rcache_get_tmp();                \
+	int rm_ = (rn == rm) ? t_ : rm; /* Rm == shifted Rn */ \
 	emith_and_r_r_imm(AT, sr, T);             \
 	emith_lsr(FC, rn, 31); /*Rn = (Rn<<1)+T*/ \
 	emith_lsl(t_, rn, 1);                     \
 	emith_or_r_r(t_, AT);                     \
+	/* Rm is the shifted Rn above when aliased */\
 	emith_or_r_imm(sr, T); /* T = !carry */   \
 	emith_eor_r_r(sr, FC);                    \
 	emith_tst_r_imm(sr, Q);  /* if (Q ^ M) */ \
 	EMITH_JMP3_START(DCOND_EQ);               \
-	emith_add_r_r_r(rn, t_, rm);              \
+	emith_add_r_r_r(rn, t_, rm_);             \
 	EMIT(R5_SLTU_REG(FC, rn, t_));            \
 	EMITH_JMP3_MID(DCOND_EQ);                 \
-	emith_sub_r_r_r(rn, t_, rm);              \
+	emith_sub_r_r_r(rn, t_, rm_);             \
 	EMIT(R5_SLTU_REG(FC, t_, rn));            \
 	EMITH_JMP3_END();                         \
 	emith_eor_r_r(sr, FC); /* T ^= carry */   \

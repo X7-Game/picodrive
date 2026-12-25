@@ -55,6 +55,12 @@ void carthw_ssf2_write8(u32 a, u32 d)
 
   cpu68k_map_set(m68k_read8_map,  target, target + 0x80000 - 1, Pico.rom + base, 0);
   cpu68k_map_set(m68k_read16_map, target, target + 0x80000 - 1, Pico.rom + base, 0);
+
+  // The sh2 maps the same banks behind 0x02000000, so code it compiled from
+  // the rom that was just replaced is stale. Only this bank changed, the other
+  // windows still map what they did before.
+  if (PicoIn.AHW & PAHW_32X)
+    p32x_update_rom_bank(target);
 }
 
 void carthw_ssf2_write16(u32 a, u32 d)
@@ -1212,6 +1218,29 @@ void carthw_jcart_startup(void)
 
   PicoCartMemSetup  = carthw_jcart_mem_setup;
   carthw_chunks     = carthw_jcart_state;
+}
+
+/* QuackShot (World) (Rev A), 512 KB: address line 20 of the slot goes to the
+ * ROM's top line, 18, 19 and 21 go nowhere. The first 256 KB are at 0x000000,
+ * the other 256 KB at 0x100000, both repeated. */
+static void carthw_quackshot_mem_setup(void)
+{
+  u32 a;
+
+  for (a = 0; a < 0x400000; a += 0x40000) {
+    unsigned char *base = Pico.rom + ((a & 0x100000) ? 0x40000 : 0);
+    cpu68k_map_set(m68k_read8_map,  a, a + 0x3ffff, base, 0);
+    cpu68k_map_set(m68k_read16_map, a, a + 0x3ffff, base, 0);
+  }
+}
+
+void carthw_quackshot_startup(void)
+{
+  if (Pico.romsize != 0x80000)
+    return;
+  elprintf(EL_STATUS, "QuackShot mapper startup");
+
+  PicoCartMemSetup  = carthw_quackshot_mem_setup;
 }
 
 // vim:ts=2:sw=2:expandtab

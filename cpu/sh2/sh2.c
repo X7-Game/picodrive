@@ -5,6 +5,10 @@
  * This work is licensed under the terms of MAME license.
  * See COPYING file in the top-level directory.
  */
+/* Must precede any function definition, including the inline ones in sh2.h. */
+#include "drc_sr.h"
+DRC_DECLARE_SR;
+
 #include <string.h>
 #include <stddef.h>
 
@@ -40,6 +44,7 @@ void sh2_finish(SH2 *sh2)
 #endif
 }
 
+// Reset runs outside the DRC, so the context copy is authoritative here.
 void sh2_reset(SH2 *sh2)
 {
 	sh2->pc = p32x_sh2_read32(0, sh2);
@@ -51,15 +56,15 @@ void sh2_reset(SH2 *sh2)
 
 void sh2_do_irq(SH2 *sh2, int level, int vector)
 {
-	sh2->sr &= 0x3f3;
+	s32 sr = SH2_SR_CUR(sh2) & 0x3f3;
 
 	sh2->r[15] -= 4;
-	p32x_sh2_write32(sh2->r[15], sh2->sr, sh2);	/* push SR onto stack */
+	p32x_sh2_write32(sh2->r[15], sr, sh2);	/* push SR onto stack */
 	sh2->r[15] -= 4;
 	p32x_sh2_write32(sh2->r[15], sh2->pc, sh2);	/* push PC onto stack */
 
 	/* set I flags in SR */
-	sh2->sr = (sh2->sr & ~I) | (level << 4);
+	SH2_SR_SET(sh2, (sr & ~I) | (level << 4));
 
 	/* fetch PC */
 	sh2->pc = p32x_sh2_read32(sh2->vbr + vector * 4, sh2);
@@ -77,7 +82,7 @@ int sh2_irl_irq(SH2 *sh2, int level, int nested_call)
 		level = sh2->pending_int_irq;
 	sh2->pending_level = level;
 
-	taken = (level > ((sh2->sr >> 4) & 0x0f));
+	taken = (level > ((SH2_SR_CUR(sh2) >> 4) & 0x0f));
 	if (taken) {
 		if (!nested_call) {
 			// not in memhandler, so handle this now (recompiler friendly)
@@ -116,6 +121,8 @@ void sh2_pack(const SH2 *sh2, unsigned char *buff)
 	p[0] = sh2->pending_int_irq;
 	p[1] = sh2->pending_int_vector;
 	p[2] = sh2->m68krcycles_done;
+	/* only a sleep can last across a state save, polling state is rebuilt */
+	p[3] = sh2->state & SH2_STATE_SLEEP;
 }
 
 void sh2_unpack(SH2 *sh2, const unsigned char *buff)
@@ -129,6 +136,9 @@ void sh2_unpack(SH2 *sh2, const unsigned char *buff)
 	sh2->pending_int_vector = p[1];
 	sh2->test_irq = 1;
 	sh2->m68krcycles_done = p[2];
+	/* states from older builds have 0 here, meaning 'awake' */
+	sh2->state = p[3] & SH2_STATE_SLEEP;
+	sh2->poll_addr = sh2->poll_cycles = sh2->poll_cnt = 0;
 }
 
 #ifdef DRC_CMP

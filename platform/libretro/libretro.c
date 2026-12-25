@@ -19,6 +19,10 @@
 #include <libkern/OSCacheControl.h>
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <pthread.h>
+#endif
+
 #include "libretro-common/include/formats/image.h" // really, for IMAGE_PROCESS_NEXT?!?
 #include "libretro-common/include/formats/rpng.h"
 #include "libretro-common/include/file/file_path.h"
@@ -163,11 +167,17 @@ static bool retro_audio_buff_underrun      = false;
 
 static unsigned audio_latency              = 0;
 static bool update_audio_latency           = false;
-static uint16_t pico_events;
+
+// mouse/pointer
+static int mouse_speed = 10;
+static int mouse_pos[2];
+
 // Sega Pico stuff
+static uint16_t pico_events;
 int pico_inp_mode;
 int pico_pen_x = 320/2, pico_pen_y = 240/2;
 static int pico_page;
+static int pico_pen_pointer;
 static int pico_w, pico_h;
 static char pico_overlay_path[PATH_MAX];
 static unsigned short *pico_overlay;
@@ -488,7 +498,15 @@ void plat_munmap(void *ptr, size_t size)
 void *plat_mem_get_for_drc(size_t size)
 {
    void *mem = NULL;
-#if defined VITA
+#if defined(__APPLE__) && defined(__aarch64__) && defined(MAP_JIT)
+   // Generated code has to live in a MAP_JIT mapping on Apple silicon, which is
+   // never writable and executable at once: the drc toggles the writer
+   // protection per thread around tcache writes, see plat_drc_jit_protect().
+   mem = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+         MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+   if (mem == MAP_FAILED)
+      mem = NULL;
+#elif defined VITA
    sceKernelGetMemBlockBase(sceBlock, &mem);
 #elif defined HW_WUP
    // For WiiU, a slice of RWX memory left from the exploit is used, see:
@@ -537,6 +555,32 @@ int plat_mem_set_exec(void *ptr, size_t size)
 #endif
    return ret;
 }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+int plat_drc_jit_set_exec(void *ptr, size_t size)
+{
+   (void)ptr;
+   (void)size;
+   // nothing to do: a MAP_JIT page turns executable again as soon as the
+   // writer protection is restored, and the drc handles that itself
+   return 0;
+}
+
+void plat_drc_jit_protect(int writable)
+{
+   pthread_jit_write_protect_np(!writable);
+}
+#else
+int plat_drc_jit_set_exec(void *ptr, size_t size)
+{
+   return plat_mem_set_exec(ptr, size);
+}
+
+void plat_drc_jit_protect(int writable)
+{
+   (void)writable;
+}
+#endif
 
 static void apply_renderer()
 {
@@ -680,8 +724,102 @@ unsigned retro_api_version(void)
    return RETRO_API_VERSION;
 }
 
+#define RETRO_DEVICE_MD_3BTN      RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0)
+#define RETRO_DEVICE_MD_6BTN      RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 1)
+#define RETRO_DEVICE_MD_TEAM      RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 2)
+#define RETRO_DEVICE_MD_4WAY      RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 3)
+#define RETRO_DEVICE_MD_MOUSE     RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_MOUSE, 0)
+#define RETRO_DEVICE_MD_MENACER   RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 0)
+#define RETRO_DEVICE_MD_JUSTIFIER RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 1)
+
+static int has_4_pads;
+
+static void set_port_device(unsigned port, unsigned device)
+{
+   if (port == 0)
+      has_4_pads = (device == RETRO_DEVICE_MD_TEAM || device == RETRO_DEVICE_MD_4WAY);
+   if (port == 1)
+      pico_pen_pointer = (device == RETRO_DEVICE_POINTER);
+
+   switch (device)
+   {
+   case RETRO_DEVICE_NONE:
+      PicoSetInputDevice(port, PICO_INPUT_NOTHING);
+      break;
+   case RETRO_DEVICE_MOUSE:
+   case RETRO_DEVICE_MD_MOUSE:
+   case RETRO_DEVICE_POINTER:
+      PicoSetInputDevice(port, PICO_INPUT_MOUSE);
+      break;
+   case RETRO_DEVICE_LIGHTGUN:
+   case RETRO_DEVICE_MD_MENACER:
+      PicoSetInputDevice(port, PICO_INPUT_LIGHT_GUN);
+      break;
+   case RETRO_DEVICE_MD_JUSTIFIER:
+      if (port == 1)
+         PicoSetInputDevice(1, PICO_INPUT_JUSTIFIER);
+      else
+         PicoSetInputDevice(port, PICO_INPUT_LIGHT_GUN);
+      break;
+   case RETRO_DEVICE_MD_6BTN:
+      PicoSetInputDevice(port, PICO_INPUT_PAD_6BTN);
+      break;
+   case RETRO_DEVICE_MD_TEAM:
+      if (port == 0)
+         PicoSetInputDevice(0, PICO_INPUT_PAD_TEAM);
+      break;
+   case RETRO_DEVICE_MD_4WAY:
+      if (port == 0)
+         PicoSetInputDevice(0, PICO_INPUT_PAD_4WAY);
+      break;
+   case RETRO_DEVICE_JOYPAD:
+   case RETRO_DEVICE_MD_3BTN:
+   default:
+      PicoSetInputDevice(port, PICO_INPUT_PAD_3BTN);
+      break;
+   }
+}
+
+/* The pad can be chosen as the port's device type or, as in older versions,
+ * with an option. The option's default "3 button pad" leaves it to the port. */
+#define PORT_BY_FRONTEND (~0u)
+static unsigned port_device[2] = { RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD };
+static unsigned port_option[2] = { PORT_BY_FRONTEND, PORT_BY_FRONTEND };
+
+static void update_port(unsigned port)
+{
+   set_port_device(port, port_option[port] != PORT_BY_FRONTEND ?
+         port_option[port] : port_device[port]);
+}
+
 void retro_set_controller_port_device(unsigned port, unsigned device)
 {
+   if (port > 1)
+      return;
+
+   port_device[port] = device;
+   update_port(port);
+}
+
+static void update_port_option(unsigned port, const char *key)
+{
+   struct retro_variable var = { key, NULL };
+   unsigned device = PORT_BY_FRONTEND;
+
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+      if (strcmp(var.value, "6 button pad") == 0)
+         device = RETRO_DEVICE_MD_6BTN;
+      else if (port == 0 && strcmp(var.value, "team player") == 0)
+         device = RETRO_DEVICE_MD_TEAM;
+      else if (port == 0 && strcmp(var.value, "4way play") == 0)
+         device = RETRO_DEVICE_MD_4WAY;
+      else if (strcmp(var.value, "None") == 0)
+         device = RETRO_DEVICE_NONE;
+   }
+   if (device != port_option[port]) {
+      port_option[port] = device;
+      update_port(port);
+   }
 }
 
 void retro_get_system_info(struct retro_system_info *info)
@@ -1447,6 +1585,45 @@ bool retro_load_game(const struct retro_game_info *info)
    unsigned int cd_index = 0;
    bool is_m3u           = false;
 
+   static const struct retro_controller_description controller_descriptions_port0[] = {
+      { "3 Button Pad", RETRO_DEVICE_JOYPAD },
+      { "6 Button Pad", RETRO_DEVICE_MD_6BTN },
+      { "Sega Mouse", RETRO_DEVICE_MOUSE },
+      { "Menacer / Phaser", RETRO_DEVICE_LIGHTGUN },
+      { "Sega 4 Player Adaptor", RETRO_DEVICE_MD_TEAM },
+      { "EA 4way Play Adaptor", RETRO_DEVICE_MD_4WAY },
+      { "None", RETRO_DEVICE_NONE },
+   };
+
+   static const struct retro_controller_description controller_descriptions_port1[] = {
+      { "3 Button Pad", RETRO_DEVICE_JOYPAD },
+      { "6 Button Pad", RETRO_DEVICE_MD_6BTN },
+      { "Sega Mouse", RETRO_DEVICE_MOUSE },
+      { "Menacer / Phaser", RETRO_DEVICE_LIGHTGUN },
+      { "Konami Justifier", RETRO_DEVICE_MD_JUSTIFIER },
+      { "None", RETRO_DEVICE_NONE },
+   };
+
+   static const struct retro_controller_info controller_info[] = {
+      { controller_descriptions_port0, sizeof(controller_descriptions_port0) / sizeof(controller_descriptions_port0[0]) },
+      { controller_descriptions_port1, sizeof(controller_descriptions_port1) / sizeof(controller_descriptions_port1[0]) },
+      { NULL, 0 }
+   };
+
+   static const struct retro_controller_description controller_descriptions_pico_pad[] = {
+      { "Gamepad", RETRO_DEVICE_JOYPAD },
+   };
+   static const struct retro_controller_description controller_descriptions_pico_pen[] = {
+      { "Mouse / Pen", RETRO_DEVICE_MOUSE },
+      { "Pointer / Pen", RETRO_DEVICE_POINTER },
+   };
+
+   static const struct retro_controller_info controller_info_pico[] = {
+      { controller_descriptions_pico_pad, sizeof(controller_descriptions_pico_pad) / sizeof(controller_descriptions_pico_pad[0]) },
+      { controller_descriptions_pico_pen, sizeof(controller_descriptions_pico_pen) / sizeof(controller_descriptions_pico_pen[0]) },
+      { NULL, 0 }
+   };
+
    struct retro_input_descriptor desc[] = {
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,  "D-Pad Left" },
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,    "D-Pad Up" },
@@ -1460,6 +1637,20 @@ bool retro_load_game(const struct retro_game_info *info)
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,     "Z" },
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT,"Mode" },
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_X,      "Mouse X" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_Y,      "Mouse Y" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_LEFT,   "Mouse Left (B)" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_RIGHT,  "Mouse Right (C)" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_MIDDLE, "Mouse Middle (Start)" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_BUTTON_4,"Mouse Button 4 (A)" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X,     "Gun Screen X" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y,     "Gun Screen Y" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER,      "Gun Trigger" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_A,        "Gun Aux A (B)" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_B,        "Gun Aux B (C)" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_START,        "Gun Start" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_RELOAD,       "Gun Reload" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN, "Gun Offscreen" },
 
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,  "D-Pad Left" },
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,    "D-Pad Up" },
@@ -1473,6 +1664,20 @@ bool retro_load_game(const struct retro_game_info *info)
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,     "Z" },
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT,"Mode" },
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Start" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_X,      "Mouse X" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_Y,      "Mouse Y" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_LEFT,   "Mouse Left (B)" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_RIGHT,  "Mouse Right (C)" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_MIDDLE, "Mouse Middle (Start)" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_BUTTON_4,"Mouse Button 4 (A)" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X,     "Gun Screen X" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y,     "Gun Screen Y" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER,      "Gun Trigger" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_A,        "Gun Aux A (B)" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_B,        "Gun Aux B (C)" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_START,        "Gun Start" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_RELOAD,       "Gun Reload" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN, "Gun Offscreen" },
 
 
       { 2, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,  "D-Pad Left" },
@@ -1513,6 +1718,16 @@ bool retro_load_game(const struct retro_game_info *info)
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,     "Button 1 Start" },
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,     "Button 2" },
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Button Pause" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_X,      "Mouse X" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_Y,      "Mouse Y" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_LEFT,   "Button 1" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_RIGHT,  "Button 2" },
+      { 0, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_MIDDLE, "Button Pause" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X,     "Gun Screen X" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y,     "Gun Screen Y" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER,      "Gun Trigger (Button 1)" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_START,        "Gun Pause" },
+      { 0, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN, "Gun Offscreen" },
 
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,  "D-Pad Left" },
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,    "D-Pad Up" },
@@ -1521,6 +1736,16 @@ bool retro_load_game(const struct retro_game_info *info)
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,     "Button 1 Start" },
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,     "Button 2" },
       { 1, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START, "Button Pause" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_X,      "Mouse X" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_Y,      "Mouse Y" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_LEFT,   "Button 1" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_RIGHT,  "Button 2" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_MIDDLE, "Button Pause" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X,     "Gun Screen X" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y,     "Gun Screen Y" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER,      "Gun Trigger (Button 1)" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_START,        "Gun Pause" },
+      { 1, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN, "Gun Offscreen" },
 
       { 0 },
    };
@@ -1537,6 +1762,13 @@ bool retro_load_game(const struct retro_game_info *info)
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,     "Pen on Pad" },
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L,     "Previous Page" },
       { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,     "Next Page" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_X,      "Pen X" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_Y,      "Pen Y" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_LEFT,   "Pen Button" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_RIGHT,  "Pen State (Up/Down)" },
+      { 1, RETRO_DEVICE_MOUSE,  0, RETRO_DEVICE_ID_MOUSE_MIDDLE, "Red Button" },
+      { 1, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED, "Pen on Pad" },
+      { 1, RETRO_DEVICE_POINTER, 1, RETRO_DEVICE_ID_POINTER_PRESSED, "Pen on Storyware" },
 
       { 0 },
    };
@@ -1678,11 +1910,20 @@ bool retro_load_game(const struct retro_game_info *info)
 
    strncpy(pico_overlay_path, content_path, sizeof(pico_overlay_path)-4);
    if (PicoIn.AHW & PAHW_PICO)
+   {
+      environ_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)controller_info_pico);
       environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc_pico);
+   }
    else if (PicoIn.AHW & PAHW_SMS)
+   {
+      environ_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)controller_info);
       environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc_sms);
+   }
    else
+   {
+      environ_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void *)controller_info);
       environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+   }
 
    PicoLoopPrepare();
 
@@ -1828,30 +2069,10 @@ static const unsigned short retro_pico_map[] = {
    [RETRO_DEVICE_ID_JOYPAD_R]      = 1 << GBTN_Z,
 };
 #define RETRO_PICO_MAP_LEN (sizeof(retro_pico_map) / sizeof(retro_pico_map[0]))
-
-static int has_4_pads;
-
+ 
 static void snd_write(int len)
 {
    audio_batch_cb(PicoIn.sndOut, len / 4);
-}
-
-static enum input_device input_name_to_val(const char *name)
-{
-   if (strcmp(name, "3 button pad") == 0)
-      return PICO_INPUT_PAD_3BTN;
-   if (strcmp(name, "6 button pad") == 0)
-      return PICO_INPUT_PAD_6BTN;
-   if (strcmp(name, "team player") == 0)
-      return PICO_INPUT_PAD_TEAM;
-   if (strcmp(name, "4way play") == 0)
-      return PICO_INPUT_PAD_4WAY;
-   if (strcmp(name, "None") == 0)
-      return PICO_INPUT_NOTHING;
-
-   if (log_cb)
-      log_cb(RETRO_LOG_WARN, "invalid picodrive_input: '%s'\n", name);
-   return PICO_INPUT_PAD_3BTN;
 }
 
 static void update_variables(bool first_run)
@@ -1865,18 +2086,15 @@ static void update_variables(bool first_run)
    unsigned short old_snd_filter;
    int32_t old_snd_filter_range;
 
-   var.value = NULL;
-   var.key = "picodrive_input1";
-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-      int input = input_name_to_val(var.value);
-      PicoSetInputDevice(0, input);
-      has_4_pads = input == PICO_INPUT_PAD_TEAM || input == PICO_INPUT_PAD_4WAY;
-   }
+   update_port_option(0, "picodrive_input1");
+   update_port_option(1, "picodrive_input2");
 
    var.value = NULL;
-   var.key = "picodrive_input2";
+   var.key = "picodrive_mouse_speed";
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-      PicoSetInputDevice(1, input_name_to_val(var.value));
+      mouse_speed = 10 * atof(var.value);
+   else
+      mouse_speed = 10;
 
    var.value = NULL;
    var.key = "picodrive_ramcart";
@@ -2013,6 +2231,15 @@ static void update_variables(bool first_run)
       PicoIn.overclockM68k = 0;
       if (var.value[0] == '+')
          PicoIn.overclockM68k = atoi(var.value + 1);
+   }
+
+   var.value = NULL;
+   var.key = "picodrive_pwm_irq_opt";
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+      if (strcmp(var.value, "enabled") == 0)
+         PicoIn.opt |= POPT_PWM_IRQ_OPT;
+      else
+         PicoIn.opt &= ~POPT_PWM_IRQ_OPT;
    }
 
 #ifdef DRC_SH2
@@ -2305,6 +2532,30 @@ void emu_pico_overlay(u16 *pd, int w, int h, int pitch)
 	}
 }
 
+/* Pico pen from an absolute pointer on port 1 ("Pointer / Pen"):
+ *   pointer 0 pressed - pen over the drawing pad (y 0x1fc-0x2f7)
+ *   pointer 1 pressed - pen over the storyware (y 0x2f8-0x3f3), takes precedence
+ *   neither pressed   - pen out of range (bit 15 set, as "Pen Up")
+ *   x 0x03c-0x17c on either; mouse buttons as for "Mouse / Pen".
+ * Written after the pad modes, so the pointer decides where the pen is. */
+static void pico_pen_from_pointer(void)
+{
+   int book = input_state_cb(1, RETRO_DEVICE_POINTER, 1, RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
+   int over = book || input_state_cb(1, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
+   int idx = book ? 1 : 0;
+   int px = input_state_cb(1, RETRO_DEVICE_POINTER, idx, RETRO_DEVICE_ID_POINTER_X);
+   int py = input_state_cb(1, RETRO_DEVICE_POINTER, idx, RETRO_DEVICE_ID_POINTER_Y);
+
+   pico_pen_x = ((px + 0x7fff) * (0x17c - 0x03c)) / 0xfffe;
+   pico_pen_y = ((py + 0x7fff) * (0x2f7 - 0x1fc)) / 0xfffe;
+   PicoPicohw.pen_pos[0] = 0x03c + pico_pen_x;
+   PicoPicohw.pen_pos[1] = (book ? 0x2f8 : 0x1fc) + pico_pen_y;
+   if (!over) {
+      PicoPicohw.pen_pos[0] |= 0x8000;
+      PicoPicohw.pen_pos[1] |= 0x8000;
+   }
+}
+
 void run_events_pico(unsigned int events)
 {
     int lim_x;
@@ -2429,14 +2680,97 @@ void retro_run(void)
 	 if (input[pad] & (1 << i))
 	     PicoIn.pad[pad] |= retro_pico_map[i];
 
+   for (pad = 0; pad < 2; pad++)
+   {
+      if (port_type[pad] == PICO_INPUT_MOUSE)
+      {
+         // Sega Mouse / Pico Pen
+         int16_t dx = input_state_cb(pad, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X);
+         int16_t dy = input_state_cb(pad, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y);
+         int16_t btn_l = input_state_cb(pad, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
+         int16_t btn_r = input_state_cb(pad, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_RIGHT);
+         int16_t btn_m = input_state_cb(pad, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_MIDDLE);
+         int16_t btn_4 = input_state_cb(pad, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_BUTTON_4);
+
+         if (!(pad == 1 && pico_pen_pointer)) {
+            mouse_pos[0] += dx;
+            mouse_pos[1] += dy;
+            PicoIn.mouse[0] = mouse_pos[0] * mouse_speed / 10;
+            PicoIn.mouse[1] = mouse_pos[1] * mouse_speed / 10;
+            pico_pen_x = PicoIn.mouse[0];
+            pico_pen_y = PicoIn.mouse[1];
+         }
+
+         if (PicoIn.AHW & PAHW_PICO) {
+            // pen button is C, red button is B (right is pen up/down, below)
+            if (btn_l) PicoIn.pad[pad] |= 1 << GBTN_C;
+            if (btn_m) PicoIn.pad[pad] |= 1 << GBTN_B;
+         } else {
+            if (btn_l) PicoIn.pad[pad] |= 1 << GBTN_B;
+            if (btn_r) PicoIn.pad[pad] |= 1 << GBTN_C;
+            if (btn_m) PicoIn.pad[pad] |= 1 << GBTN_START;
+            if (btn_4) PicoIn.pad[pad] |= 1 << GBTN_A;
+         }
+      }
+      else if (port_type[pad] == PICO_INPUT_LIGHT_GUN || port_type[pad] == PICO_INPUT_JUSTIFIER)
+      {
+         // Menacer / Justifier
+         int16_t sx = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X);
+         int16_t sy = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y);
+         int16_t offscreen = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN);
+
+         int16_t trig = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_TRIGGER);
+         int16_t aux_a = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_A);
+         int16_t aux_b = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_AUX_B);
+         int16_t start = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_START);
+         int16_t reload = input_state_cb(pad, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_RELOAD);
+
+         if (!offscreen)
+         {
+            int x = (sx + 0x8000) * 320 / 0x10000;
+            int y = (sy + 0x8000) * 240 / 0x10000;
+            PicoIn.mouse[0] = x;
+            PicoIn.mouse[1] = y;
+         }
+
+         if (reload)
+            PicoIn.pad[pad] |= 1 << GBTN_B;
+         if (trig)
+            PicoIn.pad[pad] |= 1 << GBTN_A;
+         if (aux_a)
+            PicoIn.pad[pad] |= 1 << GBTN_C;
+         if (start)
+            PicoIn.pad[pad] |= 1 << GBTN_START;
+      }
+   }
+
    if (PicoIn.AHW == PAHW_PICO) {
-       uint16_t ev = input[0] &
-             ((1 << RETRO_DEVICE_ID_JOYPAD_L) | (1 << RETRO_DEVICE_ID_JOYPAD_R) |
-              (1 << RETRO_DEVICE_ID_JOYPAD_X) | (1 << RETRO_DEVICE_ID_JOYPAD_Y) |
-              (1 << RETRO_DEVICE_ID_JOYPAD_START));
-       uint16_t new_ev = ev & ~pico_events;
-       pico_events = ev;
-       run_events_pico(new_ev);
+      // mouse handling (in case it's enabled) already done above
+
+      static int prev_rclick = 0;
+      int rclick = input_state_cb(1, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_RIGHT);
+      if (rclick && !prev_rclick && !pico_pen_pointer) {
+          PicoPicohw.pen_pos[0] ^= 0x8000;
+          PicoPicohw.pen_pos[1] ^= 0x8000;
+          emu_status_msg("Pen %s", PicoPicohw.pen_pos[0] & 0x8000 ? "Up" : "Down");
+      }
+      prev_rclick = rclick;
+
+      uint16_t ev = input[0] &
+            ((1 << RETRO_DEVICE_ID_JOYPAD_L) | (1 << RETRO_DEVICE_ID_JOYPAD_R) |
+             (1 << RETRO_DEVICE_ID_JOYPAD_X) | (1 << RETRO_DEVICE_ID_JOYPAD_Y) |
+             (1 << RETRO_DEVICE_ID_JOYPAD_START));
+      uint16_t new_ev = ev & ~pico_events;
+      pico_events = ev;
+      run_events_pico(new_ev);
+      if (pico_pen_pointer)
+         pico_pen_from_pointer();
+      // the pen's buttons may come from the mouse port; the Pico reads port 0 only
+      PicoIn.pad[0] |= PicoIn.pad[1];
+
+      // copy clipped values back for next mouse handler run
+      PicoIn.mouse[0] = pico_pen_x;
+      PicoIn.mouse[1] = pico_pen_y;
    }
 
    if (PicoPatches)
@@ -2463,6 +2797,16 @@ void retro_run(void)
          frameskip_counter = 0;
       } else
          frameskip_counter++;
+   }
+
+   /* Don't render frames the frontend won't show, e.g. the hidden frames
+    * of run-ahead. Plain Mega Drive only: the 8-bit VDPs set the sprite
+    * overflow and collision flags while rendering */
+   if (!PicoIn.skipFrame && !PicoIn.AHW) {
+      int av;
+      if (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av) &&
+            !(av & RETRO_AV_ENABLE_VIDEO))
+         PicoIn.skipFrame = 1;
    }
 
    /* If frameskip settings have changed, update
@@ -2656,6 +3000,10 @@ void retro_init(void)
 #elif defined(RENDER_GSKIT_PS2)
    vout_buf = memalign(4096, VOUT_MAX_WIDTH * VOUT_MAX_HEIGHT * 2);
    retro_palette = memalign(128, gsKit_texture_size_ee(16, 16, GS_PSM_CT16));
+#elif defined(__linux__)
+   // whole cache lines, so that the renderers needn't read them before writing
+   if (posix_memalign(&vout_buf, 64, VOUT_MAX_WIDTH * VOUT_MAX_HEIGHT * 2))
+      vout_buf = NULL;
 #else
    vout_buf = malloc(VOUT_MAX_WIDTH * VOUT_MAX_HEIGHT * 2);
 #endif

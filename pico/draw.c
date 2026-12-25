@@ -197,8 +197,56 @@ TileFlipMaker_(pix_func,m)
 #define pix_just_write(x) \
   if (likely(t)) pd[x]=pal|t
 
+#if defined(__mips_dsp) && CPU_IS_LE
+// 4 pixels at once with the DSP instructions of MIPS: takes the same time for
+// all tiles, about as long as TileNormMaker for one without transparent pixels
+
+// the pixels != 0 in v at pd, which may be unaligned
+#define TilePut4(pd, v, pal4) {                                \
+  typedef struct { unsigned char b[4]; } px4;                  \
+  u32 o_, v_ = (v);                                            \
+  __asm__ ("lwl         %0, 3(%3)\n\t"                         \
+           "lwr         %0, 0(%3)\n\t"                         \
+           "cmpu.eq.qb  %1, $0\n\t"                            \
+           "or          %1, %1, %4\n\t"                        \
+           "pick.qb     %1, %0, %1\n\t"                        \
+           "swl         %1, 3(%3)\n\t"                         \
+           "swr         %1, 0(%3)"                             \
+           : "=&r"(o_), "+&r"(v_), "+m"(*(px4 *)(pd))          \
+           : "r"(pd), "r"(pal4));                              \
+}
+
+static inline __attribute__((always_inline))
+void TileNorm(unsigned char *pd, unsigned int pack, unsigned char pal)
+{
+  u32 a, b, pal4 = pal * 0x01010101;
+
+  // the pixels are in the bits 12-15, 8-11, 4-7, 0-3, 28-31, 24-27, ...
+  __asm__ ("wsbh          %0, %0" : "+r"(pack));
+  __asm__ ("preceu.ph.qbr %0, %1" : "=r"(a) : "r"(pack));
+  __asm__ ("preceu.ph.qbl %0, %1" : "=r"(b) : "r"(pack));
+  a = (a >> 4 | a << 8) & 0x0f0f0f0f;
+  b = (b >> 4 | b << 8) & 0x0f0f0f0f;
+  TilePut4(pd,   a, pal4);
+  TilePut4(pd+4, b, pal4);
+}
+
+static inline __attribute__((always_inline))
+void TileFlip(unsigned char *pd, unsigned int pack, unsigned char pal)
+{
+  u32 a, b, pal4 = pal * 0x01010101;
+
+  __asm__ ("preceu.ph.qbl %0, %1" : "=r"(a) : "r"(pack));
+  __asm__ ("preceu.ph.qbr %0, %1" : "=r"(b) : "r"(pack));
+  a = (a | a << 4) & 0x0f0f0f0f;
+  b = (b | b << 4) & 0x0f0f0f0f;
+  TilePut4(pd,   a, pal4);
+  TilePut4(pd+4, b, pal4);
+}
+#else
 TileNormMaker(TileNorm, pix_just_write)
 TileFlipMaker(TileFlip, pix_just_write)
+#endif
 
 #ifndef _ASM_DRAW_C
 
@@ -339,6 +387,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 {									\
   unsigned char *pd = Pico.est.HighCol;					\
   u32 *hc = ts->hc;							\
+  const u16 *nt = PicoMem.vram + ts->nametab;				\
   int tilex, dx, ty, cells;						\
   u32 code, oldcode = -1, blank = -1; /* The tile we know is blank */	\
   u32 pal = 0, pack = 0, sh, mask = ~0;					\
@@ -353,7 +402,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 									\
 /*  int force = (plane_sh&LF_FORCE) << 13; */				\
   if (dx & 7) {								\
-    code = PicoMem.vram[ts->nametab + (tilex & ts->xmask)];		\
+    code = nt[tilex & ts->xmask];					\
 /*    code &= ~force; *//* forced always draw everything */		\
 									\
     mask = 0xffffffff<<((dx&7)*4);					\
@@ -366,7 +415,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 									\
   for (; cells > 0; dx+=8, tilex++, cells--)				\
   {									\
-    code = PicoMem.vram[ts->nametab + (tilex & ts->xmask)];		\
+    code = nt[tilex & ts->xmask];					\
 /*    code &= ~force; *//* forced always draw everything */		\
 									\
     if (code != blank || ((code & 0x8000) && sh))			\
@@ -374,7 +423,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
   }									\
 									\
   if (dx & 7) {								\
-    code = PicoMem.vram[ts->nametab + (tilex & ts->xmask)];		\
+    code = nt[tilex & ts->xmask];					\
 /*    code &= ~force; *//* forced always draw everything */		\
 									\
     if (code != blank || ((code & 0x8000) && sh)) {			\
@@ -390,7 +439,8 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
   if (cache) *hc = 0;							\
 									\
   /* if oldcode wasn't changed, it means all layer is hi priority */	\
-  if (cache && (lflags & (LF_LINE|LF_LPRIO)) == LF_LINE) Pico.est.rendstatus |= PDRAW_PLANE_HI_PRIO; \
+  if (cache && (lflags & (LF_LINE|LF_LPRIO)) == LF_LINE)		\
+    Pico.est.rendstatus |= PDRAW_PLANE_HI_PRIO;				\
 }
 
 #ifndef _ASM_DRAW_C
@@ -399,6 +449,15 @@ static DrawStripMaker(DrawStrip, 4, 0x7, code, DrawTile, 1);
 static
 #endif
        DrawStripMaker(DrawStripInterlace, 5, 0xf, (code&0xfc00) | ((code&0x3ff)<<1), DrawTile, 1);
+
+// get vscroll for the cell, then work out the name table line and tile Y offset
+#define VSRamToTileY(yshift,ymask) {					\
+  int line, vscroll;							\
+  vscroll = PicoMem.vsram[plane + (cell&0x3e)];				\
+  line = (vscroll+scan)&(u16)ts->line; /* ts->line is really ymask, */	\
+  nametabadd = (line>>(yshift-1))<<(ts->line>>24); /* and shift[width] */ \
+  ty = ((line<<(yshift-4))&ymask)<<1; /* Y-Offset into tile */		\
+}
 
 // this is messy
 #define DrawStripVSRamMaker(funcname,yshift,ymask,hpcode,drawtile,cache) \
@@ -428,13 +487,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 									\
 /*  int force = (lflags&LF_FORCE) << 13; */				\
   if ((cell&1)==1 || (dx&7)) {						\
-    int line,vscroll;							\
-    vscroll = PicoMem.vsram[plane + (cell&0x3e)];			\
-									\
-    /* Find the line in the name table */				\
-    line=(vscroll+scan)&(u16)ts->line;    /* ts->line is really ymask, */ \
-    nametabadd=(line>>(yshift-1))<<(ts->line>>24); /* and shift[width] */ \
-    ty=((line<<(yshift-4))&ymask)<<1; /* Y-Offset into tile */		\
+    VSRamToTileY(yshift,ymask);		\
   }									\
   if (dx & 7) {								\
     code = PicoMem.vram[ts->nametab + nametabadd + (tilex & ts->xmask)]; \
@@ -453,13 +506,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
   {									\
     if ((cell&1)==0)							\
     {									\
-      int line,vscroll;							\
-      vscroll = PicoMem.vsram[plane + (cell&0x3e)];			\
-									\
-      /* Find the line in the name table */				\
-      line=(vscroll+scan)&(u16)ts->line;    /* ts->line is really ymask, */ \
-      nametabadd=(line>>(yshift-1))<<(ts->line>>24); /* and shift[width] */ \
-      ty=((line<<(yshift-4))&ymask)<<1; /* Y-Offset into tile */	\
+      VSRamToTileY(yshift,ymask);	\
     }									\
 									\
     code = PicoMem.vram[ts->nametab + nametabadd + (tilex & ts->xmask)]; \
@@ -472,13 +519,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
   if (dx & 7) {								\
     if ((cell&1)==0)							\
     {									\
-      int line,vscroll;							\
-      vscroll = PicoMem.vsram[plane + (cell&0x3e)];			\
-									\
-      /* Find the line in the name table */				\
-      line=(vscroll+scan)&(u16)ts->line;    /* ts->line is really ymask, */ \
-      nametabadd=(line>>(yshift-1))<<(ts->line>>24); /* and shift[width] */ \
-      ty=((line<<(yshift-4))&ymask)<<1; /* Y-Offset into tile */	\
+      VSRamToTileY(yshift,ymask);	\
     }									\
 									\
     code = PicoMem.vram[ts->nametab + nametabadd + (tilex & ts->xmask)]; \
@@ -497,7 +538,8 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
   /* terminate the cache list */					\
   if (cache) *hc = 0;							\
 									\
-  if (cache && (lflags & (LF_LINE|LF_LPRIO)) == LF_LINE) Pico.est.rendstatus |= PDRAW_PLANE_HI_PRIO; \
+  if (cache && (lflags & (LF_LINE|LF_LPRIO)) == LF_LINE)		\
+    Pico.est.rendstatus |= PDRAW_PLANE_HI_PRIO;				\
 }
 
 #ifndef _ASM_DRAW_C
@@ -677,7 +719,7 @@ static void DrawWindow(int tstart, int tend, int prio, int sh,
 static void DrawTilesFromCache(u32 *hc, int sh, int rlim, struct PicoEState *est)
 {
   unsigned char *pd = est->HighCol;
-  u32 code, dx, pack;
+  u32 code, dx, pack, first;
   int pal, hs;
 
   // *ts->hc++ = code | (dx<<16) | (ty<<26); // cache it
@@ -712,6 +754,7 @@ static void DrawTilesFromCache(u32 *hc, int sh, int rlim, struct PicoEState *est
   }
   else
   {
+    first = *hc;
     while ((code=*hc++)) {
       unsigned char *zb;
 
@@ -725,7 +768,7 @@ static void DrawTilesFromCache(u32 *hc, int sh, int rlim, struct PicoEState *est
         *zb++ &= 0x7f; *zb++ &= 0x7f; *zb++ &= 0x7f; *zb++ &= 0x7f;
       } else {
         hs = dx & 7;
-        if (*hc == 0) // last tile?
+        if (code != first) // last tile? (a left-cut tile is always the first entry)
           switch (8-hs) { case 7: *zb++ &= 0x7f;
             case 6: *zb++ &= 0x7f; case 5: *zb++ &= 0x7f; case 4: *zb++ &= 0x7f;
             case 3: *zb++ &= 0x7f; case 2: *zb++ &= 0x7f; case 1: *zb++ &= 0x7f;
@@ -1057,6 +1100,7 @@ static void DrawSpritesHiAS(unsigned char *sprited, int sh)
 
 // Forced tile drawing, without any masking and blank handling
 #define DrawTileForced(mask,yshift,ymask,hpcode,cache) {		\
+    (void)sh, (void)blank;						\
     if (code!=oldcode) {						\
       oldcode = code;							\
 									\
@@ -1179,7 +1223,7 @@ static NOINLINE void ParseSprites(int max_lines, int limit)
 {
   const struct PicoEState *est=&Pico.est;
   const struct PicoVideo *pvid=&est->Pico->video;
-  int u,link=0,sh;
+  int u,link=0;
   int table=0;
   s32 *pd = HighPreSpr + HighPreSprBank*2;
   int max_sprites = 80, max_width = 328;
@@ -1199,8 +1243,6 @@ static NOINLINE void ParseSprites(int max_lines, int limit)
     max_sprites = 64, max_line_sprites = 16, max_width = 264;
   if (*est->PicoOpt & POPT_DIS_SPRITE_LIM)
     max_line_sprites = MAX_LINE_SPRITES;
-
-  sh = pvid->reg[0xC]&8; // shadow/hilight?
 
   table=pvid->reg[5]&0x7f;
   if (pvid->reg[12]&1) table&=0x7e; // Lowest bit 0 in 40-cell mode
@@ -1236,7 +1278,7 @@ static NOINLINE void ParseSprites(int max_lines, int limit)
 
       sx_min = 8-(width<<3);
       onscr_x = sx_min < sx && sx < max_width;
-      if (sh && (code2 & 0x6000) == 0x6000)
+      if ((code2 & 0x6000) == 0x6000)
         maybe_op = SPRL_MAY_HAVE_OP;
 
       entry = (((pd - HighPreSpr) / 2) & 0x7f) | ((code2>>8)&0x80);
@@ -1529,15 +1571,16 @@ void FinalizeLine555(int sh, int line, struct PicoEState *est)
   if ((est->rendstatus & PDRAW_SOFTSCALE) && len < 320) {
     if (len >= 240 && len <= 256) {
       pd += (256-len)>>1;
-      switch (PicoIn.filter) {
+      if (est->rendstatus & PDRAW_32X_SCALE) { // 32X needs scaled CLUT data
+        // always use nearest to avoid aliasing with the scaled CLUT data
+        unsigned char *psc = ps, *pdc = psc;
+        h_upscale_nn_4_5(pd, 320, ps, 256, len, f_pal);
+        rh_upscale_nn_4_5(pdc, 320, psc, 256, 256, f_nop);
+      } else switch (PicoIn.filter) {
       case 3: h_upscale_bl4_4_5(pd, 320, ps, 256, len, f_pal); break;
       case 2: h_upscale_bl2_4_5(pd, 320, ps, 256, len, f_pal); break;
       case 1: h_upscale_snn_4_5(pd, 320, ps, 256, len, f_pal); break;
       default: h_upscale_nn_4_5(pd, 320, ps, 256, len, f_pal); break;
-      }
-      if (est->rendstatus & PDRAW_32X_SCALE) { // 32X needs scaled CLUT data
-        unsigned char *psc = ps - 256, *pdc = psc;
-        rh_upscale_nn_4_5(pdc, 320, psc, 256, 256, f_nop);
       }
     } else if (len == 160)
       switch (PicoIn.filter) {
@@ -1801,6 +1844,8 @@ PICO_INTERNAL void PicoFrameStart(void)
     blockcpy(est->SonicPal, PicoMem.cram, 0x40*2);
   }
   est->SonicPalCount = 0;
+
+  PicoVideoFrameStart();
 }
 
 static void DrawBlankedLine(int line, int offs, int sh, int bgc)
@@ -1881,6 +1926,12 @@ void PicoDrawSync(int to, int off, int on)
   offs = (240-rendlines) >> 1;
   if (to >= rendlines)
     to = rendlines-1;
+
+  // display enabled during HBLANK limits sprite parsing for this line and the
+  // next. Parse now even if the SAT is unchanged, and again on the next frame
+  // so that the limited lines don't carry over
+  if (on)
+    est->rendstatus |= PDRAW_DIRTY_SPRITES;
 
   if (est->DrawScanline <= to &&
                 (est->rendstatus & (PDRAW_DIRTY_SPRITES|PDRAW_PARSE_SPRITES)))
@@ -1970,6 +2021,31 @@ void PicoDrawBgcDMA(u16 *base, u32 source, u32 mask, int dlen, int sl)
   }
   if (BgcDMAlen > 0)
     est->rendstatus |= PDRAW_BGC_DMA;
+}
+
+// From here on, the lines are drawn into a line buffer that stays in the cache,
+// and finalize() makes the finished pixels of both the MD and the 32X from it.
+static void (*FinalizeLineOld)(int sh, int line, struct PicoEState *est);
+static int HighColIncrementOld;
+
+void PicoDrawMergeStart(void (*finalize)(int sh, int line, struct PicoEState *est))
+{
+  static unsigned char col[8+320+8] ALIGNED(32);
+
+  FinalizeLineOld = FinalizeLine;
+  HighColIncrementOld = HighColIncrement;
+  FinalizeLine = finalize;
+  HighColIncrement = 0;
+  Pico.est.HighCol = col;
+}
+
+void PicoDrawMergeEnd(void)
+{
+  int offs = (240-rendlines) >> 1;
+
+  FinalizeLine = FinalizeLineOld;
+  HighColIncrement = HighColIncrementOld;
+  Pico.est.HighCol = HighColBase + (offs + Pico.est.DrawScanline) * HighColIncrement;
 }
 
 // also works for fast renderer

@@ -1,7 +1,7 @@
 @*
 @* PicoDrive
 @* (C) notaz, 2010
-@* (C) irixxxx, 2019-2023
+@* (C) irixxxx, 2019-2026
 @*
 @* This work is licensed under the terms of MAME license.
 @* See COPYING file in the top-level directory.
@@ -15,6 +15,10 @@
 
 .equiv P32XV_PRI,  (1<< 7)
 .equiv H32_OFFS, 3
+
+@ Bit 5 of a 32X pixel word is the priority flag: it steers the MD/32X mixing
+@ and is not part of the colour, so every path masks it out. The .else paths
+@ fold the MD background result into the same bit so one tst covers both.
 
 .text
 .align 2
@@ -114,6 +118,10 @@
     add     r11,r11,#8
     mov     r6, #320/2
     add     r5, r1, r12, lsl #1 @ p32x = dram + dram[l]
+    add     r12,r12,#1          @ shift, only if line offset != 0xff (hw bug)
+    tst     r12,#0xff
+    andne   r12,r2, #0x100      @ shift
+    addne   r5, r5, r12,lsr #7
 
     and     lr, r2, #(2|4)<<8
     cmp     lr, #2<<8        @ H32 mode, MD layer centered?
@@ -148,12 +156,14 @@
 .if \do_md
     cmp     r3, r12, lsl #26
     tstne   r7, #0x20<<16
+    bic     r7, r7, #0x20<<16 @ prio bit is not colour
     movne   r12,r12, lsl #1  @ load MD color if no 32X prio and not bg
     ldrneh  r12,[r9, r12]
     moveq   r12,r7, lsr #16  @ else replace with 32X color
 
     cmp     r3, lr,  lsl #26
     tstne   r8, #0x20<<16
+    bic     r8, r8, #0x20<<16
     movne   lr, lr,  lsl #1  @ load MD color if no 32X prio and not bg
     ldrneh  lr, [r9, lr]
     moveq   lr, r8, lsr #16  @ else replace with 32X color
@@ -164,11 +174,13 @@
 .if \do_h32
     cmp     r3, r12, lsl #26 @ replace MD bg info into prio bit
     tstne   r7, #0x20<<16
+    bic     r7, r7, #0x20<<16
     ldrneh  r7, [r0, #2*H32_OFFS]
     moveq   r7, r7, lsr #16
 
     cmp     r3, lr,  lsl #26
     tstne   r8, #0x20<<16
+    bic     r8, r8, #0x20<<16
     ldrneh  r8, [r0, #2*H32_OFFS+2]
     moveq   r8, r8, lsr #16
 
@@ -177,11 +189,13 @@
 .else
     cmp     r3, r12, lsl #26 @ replace MD bg info into prio bit
     tstne   r7, #0x20<<16
+    bic     r7, r7, #0x20<<16
     moveq   r7, r7, lsr #16
     streqh  r7, [r0, #0]
 
     cmp     r3, lr,  lsl #26
     tstne   r8, #0x20<<16
+    bic     r8, r8, #0x20<<16
     moveq   r8, r8, lsr #16
     streqh  r8, [r0, #2]
 
@@ -229,6 +243,7 @@
     mov     r7, r7, lsr #16
 
     tst     r7, #0x20        @ check for prio transfer
+    bic     r7, r7, #0x20    @ prio bit is not colour
     bne     9f @ bg_loop
 
     add     r11,r11,r8       @ consume md pixels (not used)
@@ -261,13 +276,13 @@
 .if \do_h32
     add     r0, r0, #4
     cmp     r3, r12,lsl #26  @ MD pixel 0 has bg?
-    ldrneh  lr, [r0, #2*H32_OFFS-4]
+    ldrneh  r12,[r0, #2*H32_OFFS-4]
     streqh  r7, [r0, #-4]
-    strneh  lr, [r0, #-4]
+    strneh  r12,[r0, #-4]
     cmp     r3, lr, lsl #26  @ MD pixel 1 has bg?
-    ldrneh  lr, [r0, #2*H32_OFFS-2]
+    ldrneh  r12,[r0, #2*H32_OFFS-2]
     streqh  r7, [r0, #-2]
-    strneh  lr, [r0, #-2]
+    strneh  r12,[r0, #-2]
 .else
     add     r0, r0, #4
     cmp     r3, r12,lsl #26  @ MD pixel 0 has bg?
@@ -330,8 +345,10 @@
     add     r11,r11,#8
     mov     r6, #320/2
     add     r5, r1, r12, lsl #1 @ p32x = dram + dram[l]
-    and     r12,r2, #0x100      @ shift
-    add     r5, r5, r12,lsr #8
+    add     r12,r12,#1          @ shift, only if line offset != 0xff (hw bug)
+    tst     r12,#0xff
+    andne   r12,r2, #0x100      @ shift
+    addne   r5, r5, r12,lsr #8
 
     and     lr, r2, #(2|4)<<8
     cmp     lr, #2<<8        @ H32 mode, MD layer centered?
@@ -360,15 +377,15 @@
 
 .if \do_md
     cmp     r3, r12, lsl #26
+    moveq   r12,r7           @ MD bg: keep 32X color
     movne   r12,r12, lsl #1  @ load MD color if not bg
     ldrneh  r12,[r9, r12]
-    orreq   r7, r7, #0x20    @ accumulate MD bg info into prio bit
     cmp     r3, lr,  lsl #26
+    moveq   lr, r8           @ MD bg: keep 32X color
     movne   lr, lr,  lsl #1
     ldrneh  lr, [r9, lr]
-    orreq   r8, r8, #0x20
 
-    tst     r7, #0x20        @ replace 32X with MD color if no prio and not bg
+    tst     r7, #0x20        @ replace 32X with MD color if no prio
     moveq   r7, r12
     tst     r8, #0x20
     moveq   r8, lr
@@ -376,28 +393,28 @@
     str     r7, [r0], #4     @ (no write combining on ARM9)
 .else
 .if \do_h32
-    cmp     r3, r12, lsl #26 @ replace MD bg info into prio bit
-    orreq   r7, r7, #0x20
-    cmp     r3, lr,  lsl #26
-    orreq   r8, r8, #0x20
-
-    tst     r7, #0x20
-    ldreqh  r7, [r0, #2*H32_OFFS]
-    tst     r8, #0x20
+    cmp     r3, r12, lsl #26 @ MD pixel 0 bg?
+    orr     r12,r7, r7, lsr #16 @ both pixels' prio bits into bit 5 of a copy
+    orreq   r12,r12, #0x20
+    tst     r12,#0x20        @ MD bg or 32X pixel opaque?
+    ldreqh  r7, [r0, #2*H32_OFFS]     @ no: use MD pixel
+    cmp     r3, lr,  lsl #26 @ MD pixel 1 bg?
+    orr     r12,r8, r8, lsr #16
+    orreq   r12,r12, #0x20
+    tst     r12,#0x20
     ldreqh  r8, [r0, #2*H32_OFFS+2]
 
     orr     r7, r7, r8, lsl #16 @ combine 2 pixels to optimize memory bandwidth
     str     r7, [r0], #4     @ (no write combining on ARM9)
 .else
-    cmp     r3, r12, lsl #26 @ replace MD bg info into prio bit
-    orreq   r7, r7, #0x20
-    cmp     r3, lr,  lsl #26
-    orreq   r8, r8, #0x20
-
     add     r0, r0, #4       @ store 32x pixels if 32X prio or MD bg
-    tst     r7, #0x20
-    strneh  r7, [r0, #-4]
-    tst     r8, #0x20
+    cmp     r3, r12, lsl #26 @ MD pixel 0 bg?
+    streqh  r7, [r0, #-4]    @ yes: store the 32X pixel
+    tstne   r7, #0x20        @ no: 32X pixel has prio?
+    strneh  r7, [r0, #-4]    @ yes: store the 32X pixel
+    cmp     r3, lr,  lsl #26 @ MD pixel 1 bg?
+    streqh  r8, [r0, #-2]
+    tstne   r8, #0x20
     strneh  r8, [r0, #-2]
 .endif
 .endif
@@ -476,13 +493,13 @@
 .if \do_h32
     add     r0, r0, #4
     cmp     r3, r12,lsl #26  @ MD pixel 0 has bg?
-    ldrneh  lr, [r0, #2*H32_OFFS-4]
+    ldrneh  r12,[r0, #2*H32_OFFS-4]
     streqh  r7, [r0, #-4]
-    strneh  lr, [r0, #-4]
+    strneh  r12,[r0, #-4]
     cmp     r3, lr, lsl #26  @ MD pixel 1 has bg?
-    ldrneh  lr, [r0, #2*H32_OFFS-2]
+    ldrneh  r12,[r0, #2*H32_OFFS-2]
     streqh  r7, [r0, #-2]
-    strneh  lr, [r0, #-2]
+    strneh  r12,[r0, #-2]
 .else
     add     r0, r0, #4
     cmp     r3, r12,lsl #26  @ MD pixel 0 has bg?
@@ -544,39 +561,50 @@
     mov     r6, #320
     add     r5, r1, r12, lsl #1 @ p32x = dram + dram[l]
 
+    add     r12,r12,#1       @ shift, only if line offset != 0xff (hw bug)
+    tst     r12,#0xff
+    mov     r8, #0
+    andne   r12,r2, #0x100   @ shift
+    subne   r8, r8, r12, lsr #8
+
     and     lr, r2, #(2|4)<<8
     cmp     lr, #2<<8        @ H32 mode, MD layer centered?
-    subeq   r5, r5, #3*2     @ MD layer centered
+    addeq   r8, r8, #3       @ MD layer centered
 
 2: @ loop_inner:
-    ldrh    r8, [r5], #2     @ control word
-    and     r12,r8, #0xff
+    ldrh    r12, [r5], #2    @ control word
+    add     r8, r8, r12, lsr #8
+    adds    r8, r8, #1
+    ble     2b
+    and     r12,r12, #0xff
     mov     r12,r12,lsl #1
     ldrh    lr, [r10,r12]    @ t = 32x pixel
-    eor     lr, lr, #0x20
+    eor     lr, lr, #0x20    @ prio is stored inverted, flip it for the tests
 
 3: @ loop_innermost:
     subs    r6, r6, #1
     ldrgeb  r7, [r11], #1    @ MD pixel
     blt     0b @ loop_outer
     tst     lr, #0x20
-    cmpne   r3, r7, lsl #26  @ MD has bg pixel?
+    cmpne   r3, r7,  lsl #26  @ MD has bg pixel?
 .if \do_md
     mov     r7, r7, lsl #1
     ldrneh  r12,[r9, r7]     @ t = palmd[*pmd]
-    streqh  lr, [r0], #2
-    strneh  r12,[r0], #2     @ *dst++ = t
+    eoreq   r12,lr, #0x20    @ dst takes the colour, not the flag
+    strh    r12,[r0], #2     @ *dst++ = t
 .else
 .if \do_h32
-    ldrneh  lr, [r0, #2*H32_OFFS]
-    strh    lr, [r0], #2
+    ldrneh  r12,[r0, #2*H32_OFFS]
+    eoreq   r12,lr, #0x20
+    strh    r12,[r0], #2
 .else
-    streqh  lr, [r0]
+    eoreq   r12,lr, #0x20
+    streqh  r12,[r0]
     add     r0, r0, #2
 .endif
 .endif
-    subs    r8, r8, #0x100
-    bge     3b @ loop_innermost
+    subs    r8, r8, #1
+    bgt     3b @ loop_innermost
     b       2b @ loop_inner
 .endm
 

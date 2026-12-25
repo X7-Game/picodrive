@@ -483,7 +483,7 @@ enum { OPS_STD, OPS_STDU /*,OPS_STQ*/ };
 // XXX: tcache_ptr type for SVP and SH2 compilers differs..
 #define EMIT_PTR(ptr, x) \
 	do { \
-		*(u32 *)(ptr) = x; \
+		*(u32 *)emith_code_rw(ptr) = x; \
 		ptr = (void *)((u8 *)(ptr) + sizeof(u32)); \
 	} while (0)
 
@@ -1638,18 +1638,20 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
  */
 #define emith_sh2_div1_step(rn, rm, sr) do {      \
 	int t_ = rcache_get_tmp();                \
+	int rm_ = (rn == rm) ? t_ : rm; /* Rm == shifted Rn */ \
 	emith_and_r_r_imm(AT, sr, T);             \
 	emith_lsr(FC, rn, 31); /*Rn = (Rn<<1)+T*/ \
 	emith_lsl(t_, rn, 1);                     \
 	emith_or_r_r(t_, AT);                     \
+	/* Rm is the shifted Rn above when aliased */\
 	emith_or_r_imm(sr, T); /* T = !carry */   \
 	emith_eor_r_r(sr, FC);                    \
 	emith_tst_r_imm(sr, Q);  /* if (Q ^ M) */ \
 	EMITH_JMP3_START(DCOND_EQ);               \
-	emith_add_r_r_r(rn, t_, rm);              \
+	emith_add_r_r_r(rn, t_, rm_);             \
 	EMIT(PPC_CMPLW_REG(rn, t_));              \
 	EMITH_JMP3_MID(DCOND_EQ);                 \
-	emith_sub_r_r_r(rn, t_, rm);              \
+	emith_sub_r_r_r(rn, t_, rm_);             \
 	EMIT(PPC_CMPLW_REG(t_, rn));              \
 	EMITH_JMP3_END();                         \
 	EMIT(PPC_MFCR_REG(FC));                   \

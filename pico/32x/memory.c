@@ -115,8 +115,15 @@ void p32x_m68k_poll_event(u32 a, u32 flags)
     m68k_poll.addr1 = m68k_poll.addr2 = m68k_poll.cnt = 0;
 }
 
-void NOINLINE p32x_sh2_poll_detect(u32 a, SH2 *sh2, u32 flags, int maxcnt)
+static inline __attribute__((always_inline))
+void sh2_poll_detect(u32 a, SH2 *sh2, u32 flags, int maxcnt)
 {
+#ifdef DRC_SR_REG
+  // Dirty trick: cache ownership locally here since it's not going to change;
+  // makes several accesses to the SR register faster
+  SH2 *sh2_sr_owner = sh2_drc_owner;
+#define sh2_drc_owner sh2_sr_owner
+#endif
   u32 cycles_done = sh2_cycles_done_t(sh2);
   u32 cycles_diff = cycles_done - sh2->poll_cycles;
 
@@ -141,6 +148,10 @@ void NOINLINE p32x_sh2_poll_detect(u32 a, SH2 *sh2, u32 flags, int maxcnt)
         p[(a & 0x3ffff) >> SH2_DRCBLK_RAM_SHIFT] |= 0x80;
         // mark next word too to enable poll fifo for 32bit access
         p[((a+2) & 0x3ffff) >> SH2_DRCBLK_RAM_SHIFT] |= 0x80;
+        sh2s[0].drcblk_any[(a & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] =
+        sh2s[1].drcblk_any[(a & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] = 1;
+        sh2s[0].drcblk_any[((a+2) & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] =
+        sh2s[1].drcblk_any[((a+2) & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] = 1;
       }
 #endif
     }
@@ -151,6 +162,14 @@ void NOINLINE p32x_sh2_poll_detect(u32 a, SH2 *sh2, u32 flags, int maxcnt)
   }
   sh2->poll_cycles = cycles_done;
   sh2_set_polling(sh2);
+#ifdef DRC_SR_REG
+#undef sh2_drc_owner
+#endif
+}
+
+void NOINLINE p32x_sh2_poll_detect(u32 a, SH2 *sh2, u32 flags, int maxcnt)
+{
+  sh2_poll_detect(a, sh2, flags, maxcnt);
 }
 
 void NOINLINE p32x_sh2_poll_event(u32 a, SH2 *sh2, u32 flags, u32 m68k_cycles)
@@ -169,6 +188,28 @@ void NOINLINE p32x_sh2_poll_event(u32 a, SH2 *sh2, u32 flags, u32 m68k_cycles)
 
   if (!(sh2->state & (SH2_STATE_CPOLL|SH2_STATE_VPOLL|SH2_STATE_RPOLL)))
     sh2->poll_addr = sh2->poll_cycles = sh2->poll_cnt = 0;
+}
+
+// clear poll detection state, so the CPUs restart from a known point.
+// Used on state load and at the start of every frame, so that a state
+// loaded and carried on runs the same as an uninterrupted run.
+// SH2_STATE_SLEEP is kept, a DMA wait can span a frame boundary.
+void p32x_clear_poll_state(void)
+{
+  int i;
+
+  if (Pico32x.emu_flags & (P32XF_68KCPOLL|P32XF_68KVPOLL)) {
+    // the 68k was stopped by poll detection, not by a STOP instruction
+    Pico32x.emu_flags &= ~(P32XF_68KCPOLL|P32XF_68KVPOLL);
+    SekSetStop(0);
+  }
+  memset(&m68k_poll, 0, sizeof(m68k_poll));
+  SekNotPolling = 0;
+
+  for (i = 0; i < 2; i++) {
+    sh2s[i].state &= ~(SH2_STATE_CPOLL|SH2_STATE_VPOLL|SH2_STATE_RPOLL);
+    sh2s[i].poll_addr = sh2s[i].poll_cycles = sh2s[i].poll_cnt = 0;
+  }
 }
 
 static NOINLINE void sh2s_sync_on_read(SH2 *sh2, unsigned cycles)
@@ -192,6 +233,7 @@ struct sh2_poll_fifo {
   int cpu;
 } sh2_poll_fifo[PFIFO_CNT][PFIFO_SZ];
 unsigned sh2_poll_rd[PFIFO_CNT], sh2_poll_wr[PFIFO_CNT]; // ringbuffer pointers
+static u8 sh2_poll_cpus[PFIFO_CNT]; // for which cpus there may be something
 
 static NOINLINE u32 sh2_poll_read(u32 a, u32 d, unsigned int cycles, SH2* sh2)
 {
@@ -220,6 +262,12 @@ static NOINLINE u32 sh2_poll_read(u32 a, u32 d, unsigned int cycles, SH2* sh2)
       }
     }
   }
+
+  // is anything left for this cpu?
+  for (idx = sh2_poll_rd[hix]; idx != sh2_poll_wr[hix]; idx = (idx+1) % PFIFO_SZ)
+    if (fifo[idx].cpu & cpu)
+      return d;
+  sh2_poll_cpus[hix] &= ~cpu;
   return d;
 }
 
@@ -263,6 +311,47 @@ static NOINLINE void sh2_poll_write(u32 a, u32 d, unsigned int cycles, SH2 *sh2)
   }
 
   sh2_poll_rd[hix] = rd; sh2_poll_wr[hix] = wr;
+  sh2_poll_cpus[hix] = 7;
+}
+
+#define sh2_poll_pending(a, cpu) (sh2_poll_cpus[((a) >> 1) % PFIFO_CNT] & (cpu))
+
+#ifdef DRC_SH2
+// Poll loops: the translated code calls this when a turn of such a loop is over
+// and another one begins, with the cycles of a turn, but without bus waits. If
+// nothing can change what the loop reads, the turns up to the one in which
+// p32x_sh2_poll_detect() stops the SH2 all do the same. So these are left out,
+// only their cycles and polls are counted.
+void REGPARM(2) p32x_sh2_poll_skip(SH2 *sh2, int cycles)
+{
+  int turns = sh2->poll_same;
+  int left = SH2_SR_CUR(sh2) >> 12; // no turn begins if this is negative
+
+  if (turns <= 0 || left < 0 || sh2_not_polling(sh2) ||
+      (sh2->state & (SH2_STATE_CPOLL|SH2_STATE_VPOLL|SH2_STATE_RPOLL)))
+    return;
+
+  cycles += sh2->poll_wait;
+  if (cycles <= 2 || cycles > 20) // isn't taken for polling
+    return;
+  if (left < (turns-1) * cycles)
+    turns = left / cycles + 1;
+
+  if (sh2->poll_fake)
+    Pico32x.vdp_fbcr_fake += turns;
+  sh2->poll_cnt += turns;
+  sh2->poll_cycles += turns * cycles;
+  sh2_burn_cycles(sh2, turns * cycles);
+}
+#endif
+
+// after a poll: this many more will find the same, but there are no more than
+// it takes to be detected
+static inline void sh2_poll_set_same(SH2 *sh2, int maxcnt, int wait)
+{
+  sh2->poll_same = maxcnt-1 - sh2->poll_cnt;
+  sh2->poll_wait = wait;
+  sh2->poll_fake = 0;
 }
 
 u32 REGPARM(3) p32x_sh2_poll_memory8(u32 a, u32 d, SH2 *sh2)
@@ -276,19 +365,28 @@ u32 REGPARM(3) p32x_sh2_poll_memory16(u32 a, u32 d, SH2 *sh2)
 {
   unsigned char *p = sh2->p_drcblk_ram;
   unsigned int cycles;
+  int first = -1;
 
-  DRC_SAVE_SR(sh2);
   // is this a synchronisation address?
   if(p[(a & 0x3ffff) >> SH2_DRCBLK_RAM_SHIFT] & 0x80) {
-    cycles = sh2_cycles_done_m68k(sh2);
-    sh2s_sync_on_read(sh2, cycles);
-    // check poll fifo and sign-extend the result correctly
-    d = (s16)sh2_poll_read(a, d, cycles, sh2);
+    first = 0;
+    if (sh2->poll_cnt == 0 || sh2_poll_pending(a, 1 << sh2->is_slave)) {
+      cycles = sh2_cycles_done_m68k(sh2);
+      sh2s_sync_on_read(sh2, cycles);
+      // check poll fifo and sign-extend the result correctly
+      d = (s16)sh2_poll_read(a, d, cycles, sh2);
+      if (sh2_poll_pending(a, 1 << sh2->is_slave) ||
+          (a & 0xc6000000) != 0x06000000 ||
+          d != (s16)((u16 *)sh2->p_sdram)[(a & 0x3ffff) / 2])
+        first = 99; // the next one may find something else
+    }
   }
 
-  p32x_sh2_poll_detect(a, sh2, SH2_STATE_RPOLL, 7);
+  sh2_poll_detect(a, sh2, SH2_STATE_RPOLL, 7);
+  // with a count of 0, a read of a synchronisation address syncs first
+  if (sh2->poll_cnt > first)
+    sh2_poll_set_same(sh2, 7, 0);
 
-  DRC_RESTORE_SR(sh2);
   return d;
 }
 
@@ -296,20 +394,27 @@ u32 REGPARM(3) p32x_sh2_poll_memory32(u32 a, u32 d, SH2 *sh2)
 {
   unsigned char *p = sh2->p_drcblk_ram;
   unsigned int cycles;
+  int first = -1;
 
-  DRC_SAVE_SR(sh2);
   // is this a synchronisation address?
   if(p[(a & 0x3ffff) >> SH2_DRCBLK_RAM_SHIFT] & 0x80) {
-    cycles = sh2_cycles_done_m68k(sh2);
-    sh2s_sync_on_read(sh2, cycles);
-    // check poll fifo and sign-extend the result correctly
-    d = (sh2_poll_read(a, d >> 16, cycles, sh2) << 16) |
-        ((u16)sh2_poll_read(a+2, d, cycles, sh2));
+    first = 0;
+    if (sh2->poll_cnt == 0 || sh2_poll_pending(a, 1 << sh2->is_slave) ||
+        sh2_poll_pending(a+2, 1 << sh2->is_slave)) {
+      cycles = sh2_cycles_done_m68k(sh2);
+      sh2s_sync_on_read(sh2, cycles);
+      // check poll fifo and sign-extend the result correctly
+      d = (sh2_poll_read(a, d >> 16, cycles, sh2) << 16) |
+          ((u16)sh2_poll_read(a+2, d, cycles, sh2));
+      first = 99; // the next one may find something else
+    }
   }
 
-  p32x_sh2_poll_detect(a, sh2, SH2_STATE_RPOLL, 7);
+  sh2_poll_detect(a, sh2, SH2_STATE_RPOLL, 7);
+  // with a count of 0, a read of a synchronisation address syncs first
+  if (sh2->poll_cnt > first)
+    sh2_poll_set_same(sh2, 7, 0);
 
-  DRC_RESTORE_SR(sh2);
   return d;
 }
 
@@ -361,6 +466,8 @@ static u32 p32x_reg_read16(u32 a)
 
     if (m68k_poll_detect(a, cycles, P32XF_68KCPOLL))
       SekSetStop(1);
+    if (!sh2_poll_pending(a, 1 << 2))
+      return Pico32x.regs[a / 2];
     return sh2_poll_read(a, Pico32x.regs[a / 2], cycles, NULL);
   }
 #endif
@@ -681,6 +788,26 @@ static u32 p32x_vdp_read16(u32 a)
   return d;
 }
 
+// after a poll of a VDP register, with what has been read
+static inline void sh2_poll_vdp_same(u32 a, SH2 *sh2, int is_16bit)
+{
+  int f = Pico32x.vdp_fbcr_fake & 7;
+
+  sh2_poll_set_same(sh2, 9, 1*2);
+  if ((a & 0x0e) == 0x0a) {
+    // HBLK is on for f 4 to 7, nFEN for f 0. How long will they stay?
+    if (!(a & 1) && !is_16bit)
+      f = 3 - (f & 3);
+    else if (f == 0)
+      f = 0;
+    else
+      f = (is_16bit && f < 4 ? 3 : 7) - f;
+    if (sh2->poll_same > f)
+      sh2->poll_same = f;
+    sh2->poll_fake = 1;
+  }
+}
+
 static void p32x_vdp_write8(u32 a, u32 d, SH2 *sh2)
 {
   u16 *r = Pico32x.vdp_regs;
@@ -699,7 +826,7 @@ static void p32x_vdp_write8(u32 a, u32 d, SH2 *sh2)
     case 0x03: // shift (for pp mode)
       if ((r[2 / 2] ^ d) & P32XV_SFT)
         Pico32xDrawSync(sh2);
-      r[2 / 2] = d & 1;
+      r[2 / 2] = d & P32XV_SFT;
       break;
     case 0x05: // fill len
       r[4 / 2] = d & 0xff;
@@ -717,6 +844,21 @@ static void p32x_vdp_write8(u32 a, u32 d, SH2 *sh2)
   }
 }
 
+static void fill_words(u16 *p, u32 d, int count)
+{
+  u32 *l;
+
+  d = (d & 0xffff) * 0x10001;
+  for (; count > 0 && ((uintptr_t)p & 0x1f); count--)
+    *p++ = d;
+  for (l = (u32 *)p; count >= 16; count -= 16, l += 8) {
+    PREPARE32(l);
+    l[0] = l[1] = l[2] = l[3] = l[4] = l[5] = l[6] = l[7] = d;
+  }
+  for (p = (u16 *)l; count > 0; count--)
+    *p++ = d;
+}
+
 static void p32x_vdp_write16(u32 a, u32 d, SH2 *sh2)
 {
   a &= 0x0e;
@@ -727,12 +869,16 @@ static void p32x_vdp_write16(u32 a, u32 d, SH2 *sh2)
   if (a == 8) { // fill data
     u16 *dram = Pico32xMem->dram[(Pico32x.vdp_regs[0x0a/2] & P32XV_FS) ^ 1];
     int len = Pico32x.vdp_regs[4 / 2] + 1;
-    int len1 = len;
+    int len1;
     a = Pico32x.vdp_regs[6 / 2];
-    while (len1--) {
-      dram[a] = d;
-      a = (a & 0xff00) | ((a + 1) & 0xff);
-    }
+    // only the low 8 bits of the address count up
+    len1 = 0x100 - (a & 0xff);
+    if (len1 > len)
+      len1 = len;
+    fill_words(dram + a, d, len1);
+    if (len1 < len)
+      fill_words(dram + (a & 0xff00), d, len - len1);
+    a = (a & 0xff00) | ((a + len) & 0xff);
     Pico32x.vdp_regs[0x06 / 2] = a;
     Pico32x.vdp_regs[0x08 / 2] = d;
     if (sh2 != NULL && len > 8) {
@@ -749,11 +895,27 @@ static void p32x_vdp_write16(u32 a, u32 d, SH2 *sh2)
 // ------------------------------------------------------------------
 // SH2 regs
 
-static u32 p32x_sh2reg_read16(u32 a, SH2 *sh2)
+static inline __attribute__((always_inline))
+u32 p32x_sh2reg_read16(u32 a, SH2 *sh2)
 {
   u16 *r = Pico32x.regs;
   unsigned cycles;
   a &= 0x3e;
+
+  if ((a & 0x30) == 0x20) { // comm port, read far more often than the others
+    u32 d;
+    sh2_poll_detect(a, sh2, SH2_STATE_CPOLL, 9);
+    if (sh2->poll_cnt == 0 || sh2_poll_pending(a, 1 << sh2->is_slave)) {
+      cycles = sh2_cycles_done_m68k(sh2);
+      sh2s_sync_on_read(sh2, cycles);
+      d = sh2_poll_read(a, r[a / 2], cycles, sh2);
+      if (sh2_poll_pending(a, 1 << sh2->is_slave) || d != r[a / 2])
+        return d; // the next one may find something else
+    } else
+      d = r[a / 2];
+    sh2_poll_set_same(sh2, 9, 1*2);
+    return d;
+  }
 
   switch (a/2) {
     case 0x00/2: // adapter/irq ctl
@@ -786,18 +948,6 @@ static u32 p32x_sh2reg_read16(u32 a, SH2 *sh2)
     case 0x1a/2:
     case 0x1c/2:
       return 0; // ?
-    case 0x20/2: // comm port
-    case 0x22/2:
-    case 0x24/2:
-    case 0x26/2:
-    case 0x28/2:
-    case 0x2a/2:
-    case 0x2c/2:
-    case 0x2e/2:
-      p32x_sh2_poll_detect(a, sh2, SH2_STATE_CPOLL, 9);
-      cycles = sh2_cycles_done_m68k(sh2);
-      sh2s_sync_on_read(sh2, cycles);
-      return sh2_poll_read(a, r[a / 2], cycles, sh2);
     case 0x30/2: // PWM
     case 0x32/2:
     case 0x34/2:
@@ -1120,14 +1270,14 @@ static void PicoWrite8_32x_on(u32 a, u32 d)
 static void PicoWrite8_32x_on_io(u32 a, u32 d)
 {
   PicoWrite8_io(a, d);
-  if (a == 0xa130f1)
+  if ((a & ~0x0e) == 0xa130f1)
     bank_switch_rom_68k(Pico32x.regs[4 / 2]);
 }
 
 static void PicoWrite8_32x_on_io_cd(u32 a, u32 d)
 {
   PicoWrite8_mcd_io(a, d);
-  if (a == 0xa130f1)
+  if ((a & ~0x0e) == 0xa130f1)
     bank_switch_rom_68k(Pico32x.regs[4 / 2]);
 }
 
@@ -1174,21 +1324,21 @@ static void PicoWrite16_32x_on(u32 a, u32 d)
 static void PicoWrite16_32x_on_io(u32 a, u32 d)
 {
   PicoWrite16_io(a, d);
-  if (a == 0xa130f0)
+  if ((a & ~0x0e) == 0xa130f0)
     bank_switch_rom_68k(Pico32x.regs[4 / 2]);
 }
 
 static void PicoWrite16_32x_on_io_cd(u32 a, u32 d)
 {
   PicoWrite16_mcd_io(a, d);
-  if (a == 0xa130f0)
+  if ((a & ~0x0e) == 0xa130f0)
     bank_switch_rom_68k(Pico32x.regs[4 / 2]);
 }
 
 static void PicoWrite16_32x_on_io_ssf2(u32 a, u32 d)
 {
   carthw_ssf2_write16(a, d);
-  if (a == 0x130f0)
+  if ((a & ~0x0e) == 0xa130f0)
     bank_switch_rom_68k(Pico32x.regs[4 / 2]);
 }
 
@@ -1505,19 +1655,22 @@ static REGPARM(2) u32 sh2_read8_unmapped(u32 a, SH2 *sh2)
 static u32 REGPARM(2) sh2_read8_cs0(u32 a, SH2 *sh2)
 {
   u32 d = 0;
-  DRC_SAVE_SR(sh2);
 
   sh2_burn_cycles(sh2, 1*2);
+
+  // the vdp is polled far more than the sys regs at 8 bit, the reverse of the
+  // 16 and 32 bit reads: 59.7% of the cs0 reads at 8 bit hit the vdp, 84.7%
+  // and 99.9% of the 16 and 32 bit ones the sys regs (16 titles, 1800 frames)
+  if ((a & 0x3fff0) == 0x4100) {
+    d = p32x_vdp_read16(a);
+    p32x_sh2_poll_detect(a, sh2, SH2_STATE_VPOLL, 9);
+    sh2_poll_vdp_same(a, sh2, 0);
+    goto out_16to8;
+  }
 
   // 0x3ffc0 is verified
   if ((a & 0x3ffc0) == 0x4000) {
     d = p32x_sh2reg_read16(a, sh2);
-    goto out_16to8;
-  }
-
-  if ((a & 0x3fff0) == 0x4100) {
-    d = p32x_vdp_read16(a);
-    p32x_sh2_poll_detect(a, sh2, SH2_STATE_VPOLL, 9);
     goto out_16to8;
   }
 
@@ -1544,7 +1697,6 @@ out_16to8:
 out:
   elprintf_sh2(sh2, EL_32X, "r8  [%08x]       %02x @%06x",
     a, d, sh2_pc(sh2));
-  DRC_RESTORE_SR(sh2);
   return (s8)d;
 }
 
@@ -1567,7 +1719,6 @@ static u32 REGPARM(2) sh2_read16_unmapped(u32 a, SH2 *sh2)
 static u32 REGPARM(2) sh2_read16_cs0(u32 a, SH2 *sh2)
 {
   u32 d = 0;
-  DRC_SAVE_SR(sh2);
 
   sh2_burn_cycles(sh2, 1*2);
 
@@ -1581,6 +1732,7 @@ static u32 REGPARM(2) sh2_read16_cs0(u32 a, SH2 *sh2)
   if ((a & 0x3fff0) == 0x4100) {
     d = p32x_vdp_read16(a);
     p32x_sh2_poll_detect(a, sh2, SH2_STATE_VPOLL, 9);
+    sh2_poll_vdp_same(a, sh2, 1);
     goto out;
   }
 
@@ -1600,7 +1752,6 @@ out:
   elprintf_sh2(sh2, EL_32X, "r16 [%08x]     %04x @%06x",
     a, d, sh2_pc(sh2));
 out_noprint:
-  DRC_RESTORE_SR(sh2);
   return (s16)d;
 }
 
@@ -1621,6 +1772,7 @@ static u32 REGPARM(2) sh2_read32_unmapped(u32 a, SH2 *sh2)
 static u32 REGPARM(2) sh2_read32_cs0(u32 a, SH2 *sh2)
 {
   u32 d1 = sh2_read16_cs0(a, sh2) << 16, d2 = sh2_read16_cs0(a + 2, sh2) << 16;
+  sh2->poll_same = 0; // these are two polls
   return d1 | (d2 >> 16);
 }
 
@@ -1638,13 +1790,11 @@ static void sh2_sdram_poll(u32 a, u32 d, SH2 *sh2)
 {
   unsigned cycles;
 
-  DRC_SAVE_SR(sh2);
   cycles = sh2_cycles_done_m68k(sh2);
   sh2_poll_write(a, d, cycles, sh2);
   p32x_sh2_poll_event(a, sh2->other_sh2, SH2_STATE_RPOLL, cycles);
   if (p32x_sh2_ready(sh2->other_sh2, cycles+8))
     p32x_sync_other_sh2(sh2, cycles);
-  DRC_RESTORE_SR(sh2);
 }
 
 void NOINLINE sh2_sdram_checks(u32 a, u32 d, SH2 *sh2, u32 t)
@@ -1686,20 +1836,19 @@ static void REGPARM(3) sh2_write8_unmapped(u32 a, u32 d, SH2 *sh2)
 
 static void REGPARM(3) sh2_write8_cs0(u32 a, u32 d, SH2 *sh2)
 {
-  DRC_SAVE_SR(sh2);
   elprintf_sh2(sh2, EL_32X, "w8  [%08x]       %02x @%06x",
     a, d & 0xff, sh2_pc(sh2));
 
   if ((a & 0x3ffc0) == 0x4000) {
     p32x_sh2reg_write8(a, d, sh2);
-    goto out;
+    return;
   }
 
   if (Pico32x.regs[0] & P32XS_FM) {
     if ((a & 0x3fff0) == 0x4100) {
       sh2->poll_cnt = 0;
       p32x_vdp_write8(a, d, sh2);
-      goto out;
+      return;
     }
 
     if ((a & 0x3fe00) == 0x4200) {
@@ -1708,13 +1857,11 @@ static void REGPARM(3) sh2_write8_cs0(u32 a, u32 d, SH2 *sh2)
         Pico32xDrawSync(sh2);
       ((u8 *)Pico32xMem->pal)[MEM_BE2(a & 0x1ff)] = d;
       Pico32x.dirty_pal = 1;
-      goto out;
+      return;
     }
   }
 
   sh2_write8_unmapped(a, d, sh2);
-out:
-  DRC_RESTORE_SR(sh2);
 }
 
 #ifdef _ASM_32X_MEMORY_C
@@ -1732,10 +1879,12 @@ static void REGPARM(3) sh2_write8_sdram(u32 a, u32 d, SH2 *sh2)
   u32 a1 = MEM_BE2(a & 0x3ffff);
   ((u8 *)sh2->p_sdram)[a1] = d;
 #ifdef DRC_SH2
-  u8 *p = sh2->p_drcblk_ram;
-  u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-  if (t)
-    sh2_sdram_checks(a & ~1, ((u16 *)sh2->p_sdram)[a1 / 2], sh2, t);
+  if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
+    u8 *p = sh2->p_drcblk_ram;
+    u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
+    if (t)
+      sh2_sdram_checks(a & ~1, ((u16 *)sh2->p_sdram)[a1 / 2], sh2, t);
+  }
 #endif
 }
 
@@ -1761,21 +1910,20 @@ static void REGPARM(3) sh2_write16_unmapped(u32 a, u32 d, SH2 *sh2)
 
 static void REGPARM(3) sh2_write16_cs0(u32 a, u32 d, SH2 *sh2)
 {
-  DRC_SAVE_SR(sh2);
   if (((EL_LOGMASK & EL_PWM) || (a & 0x30) != 0x30)) // hide PWM
     elprintf_sh2(sh2, EL_32X, "w16 [%08x]     %04x @%06x",
       a, d & 0xffff, sh2_pc(sh2));
 
   if ((a & 0x3ffc0) == 0x4000) {
     p32x_sh2reg_write16(a, d, sh2);
-    goto out;
+    return;
   }
 
   if (Pico32x.regs[0] & P32XS_FM) {
     if ((a & 0x3fff0) == 0x4100) {
       sh2->poll_cnt = 0;
       p32x_vdp_write16(a, d, sh2);
-      goto out;
+      return;
     }
 
     if ((a & 0x3fe00) == 0x4200) {
@@ -1784,13 +1932,11 @@ static void REGPARM(3) sh2_write16_cs0(u32 a, u32 d, SH2 *sh2)
         Pico32xDrawSync(sh2);
       Pico32xMem->pal[(a & 0x1ff) / 2] = d;
       Pico32x.dirty_pal = 1;
-      goto out;
+      return;
     }
   }
 
   sh2_write16_unmapped(a, d, sh2);
-out:
-  DRC_RESTORE_SR(sh2);
 }
 
 #ifdef _ASM_32X_MEMORY_C
@@ -1808,10 +1954,12 @@ static void REGPARM(3) sh2_write16_sdram(u32 a, u32 d, SH2 *sh2)
   u32 a1 = a & 0x3fffe;
   ((u16 *)sh2->p_sdram)[a1 / 2] = d;
 #ifdef DRC_SH2
-  u8 *p = sh2->p_drcblk_ram;
-  u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-  if (t)
-    sh2_sdram_checks(a, d, sh2, t);
+  if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
+    u8 *p = sh2->p_drcblk_ram;
+    u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
+    if (t)
+      sh2_sdram_checks(a, d, sh2, t);
+  }
 #endif
 }
 
@@ -1883,11 +2031,13 @@ static void REGPARM(3) sh2_write32_sdram(u32 a, u32 d, SH2 *sh2)
   u32 a1 = a & 0x3fffc;
   *(u32 *)((char*)sh2->p_sdram + a1) = CPU_BE2(d);
 #ifdef DRC_SH2
-  u8 *p = sh2->p_drcblk_ram;
-  u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-  u32 u = p[(a1+2) >> SH2_DRCBLK_RAM_SHIFT];
-  if (t|(u<<16))
-    sh2_sdram_checks_l(a, d, sh2, t|(u<<16));
+  if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
+    u8 *p = sh2->p_drcblk_ram;
+    u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
+    u32 u = p[(a1+2) >> SH2_DRCBLK_RAM_SHIFT];
+    if (t|(u<<16))
+      sh2_sdram_checks_l(a, d, sh2, t|(u<<16));
+  }
 #endif
 }
 
@@ -2309,6 +2459,33 @@ static sh2_memmap ssh2_read8_map[0x80], ssh2_read16_map[0x80],  ssh2_read32_map[
 static sh2_write_handler *msh2_write8_map[0x80], *msh2_write16_map[0x80], *msh2_write32_map[0x80];
 static sh2_write_handler *ssh2_write8_map[0x80], *ssh2_write16_map[0x80], *ssh2_write32_map[0x80];
 
+// the maps for reads [from..to] have changed: do the same in the fast ones
+static void sh2_maps_changed(int from, int to)
+{
+#ifdef SH2_FAST_MAP
+  static const sh2_memmap *const maps[2][3] = {
+    { msh2_read8_map, msh2_read16_map, msh2_read32_map },
+    { ssh2_read8_map, ssh2_read16_map, ssh2_read32_map },
+  };
+  int cpu, size, i;
+
+  for (cpu = 0; cpu < 2; cpu++) {
+    for (i = from; i <= to; i++) {
+      u32 *fast = sh2s[cpu].fast_map[i];
+      for (size = 0; size < 3; size++) {
+        const sh2_memmap *m = &maps[cpu][size][i];
+        if (map_flag_set(m->addr))
+          fast[1 + size] = (m->addr << 1) | 0x80000000;
+        else {
+          fast[0] = m->addr << 1;
+          fast[1 + size] = m->mask;
+        }
+      }
+    }
+  }
+#endif
+}
+
 void Pico32xSwapDRAM(int b)
 {
   cpu68k_map_read_mem(0x840000, 0x85ffff, Pico32xMem->dram[b], 0);
@@ -2325,6 +2502,9 @@ void Pico32xSwapDRAM(int b)
   ssh2_read8_map[0x04/2].addr  = ssh2_read8_map[0x24/2].addr  =
   ssh2_read16_map[0x04/2].addr = ssh2_read16_map[0x24/2].addr =
   ssh2_read32_map[0x04/2].addr = ssh2_read32_map[0x24/2].addr = MAP_MEMORY(Pico32xMem->dram[b]);
+
+  sh2_maps_changed(0x04/2, 0x04/2);
+  sh2_maps_changed(0x24/2, 0x24/2);
 
   // convenience ptrs
   msh2.p_dram  = ssh2.p_dram  = Pico32xMem->dram[b];
@@ -2349,6 +2529,8 @@ static void bank_switch_rom_sh2(void)
     ssh2_read16_map[0x02/2].addr = ssh2_read16_map[0x22/2].addr = MAP_HANDLER(sh2_read16_rom);
     ssh2_read32_map[0x02/2].addr = ssh2_read32_map[0x22/2].addr = MAP_HANDLER(sh2_read32_rom);
   }
+  sh2_maps_changed(0x02/2, 0x02/2);
+  sh2_maps_changed(0x22/2, 0x22/2);
 }
 
 void PicoMemSetup32x(void)
@@ -2490,6 +2672,8 @@ void PicoMemSetup32x(void)
   ssh2_read16_map[0xc0/2].addr =
   ssh2_read32_map[0xc0/2].addr = MAP_MEMORY(ssh2.data_array);
 
+  sh2_maps_changed(0, ARRAY_SIZE(msh2_read8_map) - 1);
+
   // map DRAM area, both 68k and SH2
   Pico32xSwapDRAM((Pico32x.vdp_regs[0x0a / 2] & P32XV_FS) ^ P32XV_FS);
 
@@ -2514,6 +2698,7 @@ void PicoMemSetup32x(void)
   memset(sh2_poll_rd, 0, sizeof(sh2_poll_rd));
   memset(sh2_poll_wr, 0, sizeof(sh2_poll_wr));
   memset(sh2_poll_fifo, -1, sizeof(sh2_poll_fifo));
+  memset(sh2_poll_cpus, 0, sizeof(sh2_poll_cpus));
 
   // z80 hack
   z80_map_set(z80_write_map, 0x8000, 0xffff, z80_md_bank_write_32x, 1);
@@ -2527,6 +2712,15 @@ void p32x_update_banks(void)
     sh2_drc_flush_all();
 }
 
+// The ssf2 mapper has put a new rom behind 0x02000000 + target. The 68k sees
+// two of these banks at 0x900000, so that window has to be remapped with them;
+// on the sh2 side only the code compiled from the switched bank is stale.
+void p32x_update_rom_bank(u32 target)
+{
+  bank_switch_rom_68k(Pico32x.regs[4 / 2]);
+  sh2_drc_flush_range(0x02000000 + target, 0x80000);
+}
+
 void Pico32xMemStateLoaded(void)
 {
   bank_switch_rom_68k(Pico32x.regs[4 / 2]);
@@ -2534,12 +2728,8 @@ void Pico32xMemStateLoaded(void)
   memset(Pico32xMem->pwm, 0, sizeof(Pico32xMem->pwm));
   Pico32x.dirty_pal = 1;
 
-  memset(&m68k_poll, 0, sizeof(m68k_poll));
-  msh2.state = 0;
-  msh2.poll_addr = msh2.poll_cycles = msh2.poll_cnt = 0;
-  ssh2.state = 0;
-  ssh2.poll_addr = ssh2.poll_cycles = ssh2.poll_cnt = 0;
   memset(sh2_poll_fifo, 0, sizeof(sh2_poll_fifo));
+  memset(sh2_poll_cpus, 0, sizeof(sh2_poll_cpus));
 
   sh2_drc_flush_all();
 }

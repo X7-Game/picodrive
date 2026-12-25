@@ -326,7 +326,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "picodrive_input1",
       "Input Device 1",
       NULL,
-      "Choose which type of controller is plugged into slot 1. Note that a multiplayer adaptor uses both slots.",
+      "Choose which type of controller is plugged into slot 1. '3 Button Pad' uses the device type set for the port in the controls menu, a 3 button pad unless changed there. Note that a multiplayer adaptor uses both slots.",
       NULL,
       "input",
       {
@@ -354,6 +354,28 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "3 button pad"
    },
+   {
+      "picodrive_mouse_speed",
+      "Mouse Speed",
+      NULL,
+      "Select the mouse sensivity. This setting is used by both the Sega Mouse and the Pico Pen. Higher values increase the mouse speed.",
+      NULL,
+      "input",
+      {
+         { "0.1",          NULL },
+         { "0.2",          NULL },
+         { "0.3",          NULL },
+         { "0.5",          NULL },
+         { "0.7",          NULL },
+         { "1.0",          NULL },
+         { "1.3",          NULL },
+         { "1.6",          NULL },
+         { "2.0",          NULL },
+         { "2.5",          NULL },
+         { NULL, NULL },
+      },
+      "1.0"
+   },
 #ifdef DRC_SH2
    {
       "picodrive_drc",
@@ -370,6 +392,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "enabled"
    },
 #endif
+   {
+      "picodrive_pwm_irq_opt",
+      "32X Sound Interrupt Optimization",
+      NULL,
+      "Lets 32X games prepare up to 3 sound samples per interrupt instead of 1. Improves performance in games that play much of their sound with the 32X, but may break it.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
    {
       "picodrive_frameskip",
       "Frameskip",

@@ -6,7 +6,11 @@
  * This work is licensed under the terms of MAME license.
  * See COPYING file in the top-level directory.
  */
+#include <cpu/sh2/drc_sr.h>
+DRC_DECLARE_SR;
+
 #include "../pico_int.h"
+#include <cpu/sh2/compiler.h>
 
 static struct {
   int cycles;
@@ -48,13 +52,30 @@ void p32x_pwm_ctl_changed(void)
 
 static void do_pwm_irq(SH2 *sh2, unsigned int m68k_cycles)
 {
-  p32x_trigger_irq(NULL, m68k_cycles, P32XI_PWM);
+  // pass active sh2 so the peer is synced before the irq; scheduled events
+  // arrive with sh2 == NULL at a synchronized time
+  p32x_trigger_irq(sh2, m68k_cycles, P32XI_PWM);
 
   if (Pico32x.regs[0x30 / 2] & P32XP_RTP) {
     p32x_event_schedule(m68k_cycles, P32X_EVENT_PWM, pwm.cycles / 3 + 1);
     // note: might recurse
     p32x_dreq1_trigger();
   }
+}
+
+static void p32x_pwm_sync_68k(SH2 *sh2, unsigned int m68k_cycles)
+{
+  int cycles_diff;
+
+  // 68k-side accesses and mixing can raise PWM/DREQ1 irqs with no active sh2,
+  // so catch both sh2s up before consume_fifo() reaches an irq reload point
+  if (sh2 != NULL || pwm.cycles == 0 || pwm.doing_fifo)
+    return;
+
+  cycles_diff = (m68k_cycles * 3) - Pico32x.pwm_cycle_p;
+  if (cycles_diff >= pwm.cycles &&
+      Pico32x.pwm_irq_cnt <= cycles_diff / pwm.cycles)
+    p32x_sync_sh2s(m68k_cycles);
 }
 
 static int convert_sample(unsigned int v)
@@ -128,7 +149,7 @@ static void consume_fifo_do(SH2 *sh2, unsigned int m68k_cycles,
 static int p32x_pwm_schedule_(SH2 *sh2, unsigned int m68k_now)
 {
   unsigned int pwm_now = m68k_now * 3;
-  int cycles_diff_sh2;
+  int cycles_diff_sh2, cycles;
 
   if (pwm.cycles == 0)
     return 0;
@@ -141,8 +162,8 @@ static int p32x_pwm_schedule_(SH2 *sh2, unsigned int m68k_now)
     return 0; // masked by everyone
 
   cycles_diff_sh2 = pwm_now - Pico32x.pwm_cycle_p;
-  return (Pico32x.pwm_irq_cnt * pwm.cycles
-           - cycles_diff_sh2) / 3 + 1;
+  cycles = (Pico32x.pwm_irq_cnt * pwm.cycles - cycles_diff_sh2) / 3 + 1;
+  return (cycles > 0 ? cycles : 0);
 }
 
 void p32x_pwm_schedule(unsigned int m68k_now)
@@ -174,6 +195,7 @@ unsigned int p32x_pwm_read16(u32 a, SH2 *sh2, unsigned int m68k_cycles)
 {
   unsigned int d = 0;
 
+  p32x_pwm_sync_68k(sh2, m68k_cycles);
   consume_fifo(sh2, m68k_cycles);
 
   a &= 0x0e;
@@ -212,6 +234,7 @@ void p32x_pwm_write16(u32 a, unsigned int d, SH2 *sh2, unsigned int m68k_cycles)
   elprintf(EL_PWM, "pwm: %u: w16 %02x %04x (p %d %d)",
     m68k_cycles, a & 0x0e, d, Pico32x.pwm_p[0], Pico32x.pwm_p[1]);
 
+  p32x_pwm_sync_68k(sh2, m68k_cycles);
   consume_fifo(sh2, m68k_cycles);
 
   a &= 0x0e;
@@ -271,12 +294,14 @@ void p32x_pwm_update(s32 *buf32, int length, int stereo)
   int step;
   int p = 0;
   int xmd;
+  unsigned int cycles = SekCyclesDone();
 
-  consume_fifo(NULL, SekCyclesDone());
+  p32x_pwm_sync_68k(NULL, cycles);
+  consume_fifo(NULL, cycles);
 
   xmd = Pico32x.regs[0x30 / 2] & 0x0f;
-  if (xmd == 0 || xmd == 0x06 || xmd == 0x09 || xmd == 0x0f)
-    goto out; // invalid?
+  if (xmd == 0x00 || xmd == 0x0f)
+    goto out; // silence, or invalid
   if (pwm.silent)
     return;
 
@@ -307,8 +332,21 @@ void p32x_pwm_update(s32 *buf32, int length, int stereo)
         p &= 0xffff;
       }
     }
+    else if (xmd == 0x09 || xmd == 0x06) {
+      // single channel, stereo out
+      if (xmd & 0x06) // src is R
+        pwmb++;
+      while (length-- > 0) {
+        *buf32++ += *pwmb;
+        *buf32++ += *pwmb;
+
+        p += step;
+        pwmb += (p >> 16) * 2;
+        p &= 0xffff;
+      }
+    }
     else {
-      // mono - LMD, RMD specify dst
+      // single channel
       if (xmd & 0x06) // src is R
         pwmb++;
       if (xmd & 0x0c) // dst is R
@@ -325,13 +363,28 @@ void p32x_pwm_update(s32 *buf32, int length, int stereo)
   }
   else
   {
-    // mostly unused
-    while (length-- > 0) {
-      *buf32++ += pwmb[0];
+    // mono, mostly unused
+    if (xmd == 0x05 || xmd == 0x0a) {
+      // normal or swapped
+      while (length-- > 0) {
+        *buf32++ += (pwmb[0]+pwmb[1]) >> 1;
 
-      p += step;
-      pwmb += (p >> 16) * 2;
-      p &= 0xffff;
+        p += step;
+        pwmb += (p >> 16) * 2;
+        p &= 0xffff;
+      }
+    }
+    else {
+      // single channel
+      if (xmd & 0x06) // src is R
+        pwmb++;
+      while (length-- > 0) {
+        *buf32++ += *pwmb;
+
+        p += step;
+        pwmb += (p >> 16) * 2;
+        p &= 0xffff;
+      }
     }
   }
 
