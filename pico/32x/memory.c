@@ -844,6 +844,21 @@ static void p32x_vdp_write8(u32 a, u32 d, SH2 *sh2)
   }
 }
 
+static void fill_words(u16 *p, u32 d, int count)
+{
+  u32 *l;
+
+  d = (d & 0xffff) * 0x10001;
+  for (; count > 0 && ((uintptr_t)p & 0x1f); count--)
+    *p++ = d;
+  for (l = (u32 *)p; count >= 16; count -= 16, l += 8) {
+    PREPARE32(l);
+    l[0] = l[1] = l[2] = l[3] = l[4] = l[5] = l[6] = l[7] = d;
+  }
+  for (p = (u16 *)l; count > 0; count--)
+    *p++ = d;
+}
+
 static void p32x_vdp_write16(u32 a, u32 d, SH2 *sh2)
 {
   a &= 0x0e;
@@ -854,12 +869,16 @@ static void p32x_vdp_write16(u32 a, u32 d, SH2 *sh2)
   if (a == 8) { // fill data
     u16 *dram = Pico32xMem->dram[(Pico32x.vdp_regs[0x0a/2] & P32XV_FS) ^ 1];
     int len = Pico32x.vdp_regs[4 / 2] + 1;
-    int len1 = len;
+    int len1;
     a = Pico32x.vdp_regs[6 / 2];
-    while (len1--) {
-      dram[a] = d;
-      a = (a & 0xff00) | ((a + 1) & 0xff);
-    }
+    // only the low 8 bits of the address count up
+    len1 = 0x100 - (a & 0xff);
+    if (len1 > len)
+      len1 = len;
+    fill_words(dram + a, d, len1);
+    if (len1 < len)
+      fill_words(dram + (a & 0xff00), d, len - len1);
+    a = (a & 0xff00) | ((a + len) & 0xff);
     Pico32x.vdp_regs[0x06 / 2] = a;
     Pico32x.vdp_regs[0x08 / 2] = d;
     if (sh2 != NULL && len > 8) {

@@ -463,13 +463,6 @@ do_it:
 // are the same (transparent, mostly).
 
 #if CPU_IS_LE
-#if defined(__mips__) && defined(MIPS_PREF30)
-// The 32 bytes at p are about to be overwritten: get them into the cache without
-// reading them from memory. Only for CPUs with cache lines of 32 bytes.
-#define PREPARE32(p) __asm__ volatile("pref 30, 0(%0)" : : "r" (p) : "memory")
-#else
-#define PREPARE32(p) (void)(p)
-#endif
 #ifdef __GNUC__
 #define PRELOAD(p) __builtin_prefetch(p, 0, 1)
 #else

@@ -30,6 +30,14 @@
 #define likely(x) (x)
 #endif
 
+#if defined(__mips__) && defined(MIPS_PREF30)
+// The 32 bytes at p are about to be overwritten: get them into the cache without
+// reading them from memory. Only for CPUs with cache lines of 32 bytes.
+#define PREPARE32(p) __asm__ volatile("pref 30, 0(%0)" : : "r" (p) : "memory")
+#else
+#define PREPARE32(p) (void)(p)
+#endif
+
 #ifdef _MSC_VER
 #define snprintf _snprintf
 #define strcasecmp _stricmp
