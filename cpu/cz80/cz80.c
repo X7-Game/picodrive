@@ -68,6 +68,10 @@ static UINT8 ALIGN_DATA SZHV_dec[256];
 #if CZ80_BIG_FLAGS_ARRAY
 static UINT8 ALIGN_DATA SZHVC_add[2*256*256];
 static UINT8 ALIGN_DATA SZHVC_sub[2*256*256];
+#elif CZ80_SMALL_FLAGS_ARRAY
+// by bits 4-8 of A ^ operand ^ result, i.e. the carries into bits 4-8
+static UINT8 ALIGN_DATA HVC_add[32];
+static UINT8 ALIGN_DATA HVC_sub[32];
 #endif
 
 
@@ -181,6 +185,17 @@ void Cz80_Init(cz80_struc *CPU)
 			if ((val ^ oldval) & (oldval^newval) & 0x80) *psbc |= VF;
 			psbc++;
 		}
+	}
+#endif
+
+#if !CZ80_BIG_FLAGS_ARRAY && CZ80_SMALL_FLAGS_ARRAY
+	for (i = 0; i < 32; i++)
+	{
+		HVC_add[i] = 0;
+		if (i & 0x01) HVC_add[i] |= HF;
+		if (i & 0x10) HVC_add[i] |= CF;
+		if (!(i & 0x10) != !(i & 0x08)) HVC_add[i] |= VF;
+		HVC_sub[i] = HVC_add[i] | NF;
 	}
 #endif
 

@@ -350,6 +350,10 @@ OP_ADD:
 			zF = SZHVC_add[(A << 8) | res];
 			zA = res;
 		}
+#elif CZ80_SMALL_FLAGS_ARRAY
+		res = zA + val;
+		zF = SZ[(UINT8)res] | HVC_add[((zA ^ res ^ val) >> 4) & 0x1f];
+		zA = res;
 #else
 		res = zA + val;
 		zF = SZ[(UINT8)res] | ((res >> 8) & CF) |
@@ -393,6 +397,10 @@ OP_ADC:
 			zF = SZHVC_add[(c << 16) | (A << 8) | res];
 			zA = res;
 		}
+#elif CZ80_SMALL_FLAGS_ARRAY
+		res = zA + val + (zF & CF);
+		zF = SZ[(UINT8)res] | HVC_add[((zA ^ res ^ val) >> 4) & 0x1f];
+		zA = res;
 #else
 		res = zA + val + (zF & CF);
 		zF = SZ[res & 0xff] | ((res >> 8) & CF) |
@@ -435,6 +443,10 @@ OP_SUB:
 			zF = SZHVC_sub[(A << 8) | res];
 			zA = res;
 		}
+#elif CZ80_SMALL_FLAGS_ARRAY
+		res = zA - val;
+		zF = SZ[(UINT8)res] | HVC_sub[((zA ^ res ^ val) >> 4) & 0x1f];
+		zA = res;
 #else
 		res = zA - val;
 		zF = SZ[res & 0xff] | ((res >> 8) & CF) | NF |
@@ -478,6 +490,10 @@ OP_SBC:
 			zF = SZHVC_sub[(c << 16) | (A << 8) | res];
 			zA = res;
 		}
+#elif CZ80_SMALL_FLAGS_ARRAY
+		res = zA - val - (zF & CF);
+		zF = SZ[(UINT8)res] | HVC_sub[((zA ^ res ^ val) >> 4) & 0x1f];
+		zA = res;
 #else
 		res = zA - val - (zF & CF);
 		zF = SZ[res & 0xff] | ((res >> 8) & CF) | NF |
@@ -520,6 +536,10 @@ OP_CP:
 			zF = (SZHVC_sub[(A << 8) | res] & ~(YF | XF)) |
 				 (val & (YF | XF));
 		}
+#elif CZ80_SMALL_FLAGS_ARRAY
+		res = zA - val;
+		zF = (SZ[(UINT8)res] & (SF | ZF)) | (val & (YF | XF)) |
+			HVC_sub[((zA ^ res ^ val) >> 4) & 0x1f];
 #else
 		res = zA - val;
 		zF = (SZ[res & 0xff] & (SF | ZF)) |

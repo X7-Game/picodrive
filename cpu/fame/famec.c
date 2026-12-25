@@ -255,7 +255,7 @@
 #define NEXT \
     do { \
         FETCH_WORD(Opcode); \
-        JumpTable[Opcode](ctx); \
+        JumpBlock[Opcode >> 6][Opcode & 0x3f](ctx); \
     } while (ctx->io_cycle_counter > 0);
 
 #define RET(A) { \
@@ -524,7 +524,19 @@ extern M68K_CONTEXT PicoCpuFS68k;
 /* Custom function handler */
 typedef void (*opcode_func)(M68K_CONTEXT *ctx);
 
+#ifndef FAMEC_NO_GOTOS
 static opcode_func JumpTable[0x10000];
+#define SET_OPCODE(op, func) JumpTable[op] = (func)
+#else
+// The whole table has 256 KB, but only about 210 of its 1024 blocks of 64
+// opcodes are different. So each block is kept only once, which spares cache
+// and TLB misses. JumpTable is only there while it's built.
+#define JUMP_BLOCKS 256
+static opcode_func *JumpTable;
+static opcode_func *JumpBlock[0x10000 / 64]; // by the opcode's upper 10 bits
+static opcode_func JumpData[JUMP_BLOCKS][64];
+#define SET_OPCODE(op, func) JumpBlock[(op) >> 6][(op) & 0x3f] = (func)
+#endif
 
 // exception cycle table (taken from musashi core)
 static const s32 exception_cycle_table[256] =
@@ -1010,11 +1022,43 @@ init_jump_table:
 #else
 }
 
+// keep each block of 64 opcodes only once
+static void pack_jump_table(void)
+{
+	u32 b, i, used = 0, full = 0;
+
+	for (b = 0; b < 0x10000 / 64; b++)
+	{
+		opcode_func *block = JumpTable + b * 64;
+		// the idle loop detector changes some opcodes 6xfx and 7xfx
+		int private = (b & 3) == 3 && ((b >> 6) == 6 || (b >> 6) == 7);
+
+		for (i = private ? used : 0; i < used; i++)
+			if (!memcmp(JumpData[i], block, sizeof(JumpData[i])))
+				break;
+		if (i == JUMP_BLOCKS)
+		{
+			// can't happen as long as the opcodes stay the same
+			JumpBlock[b] = block;
+			full = 1;
+			continue;
+		}
+		if (i == used)
+			memcpy(JumpData[used++], block, sizeof(JumpData[i]));
+		JumpBlock[b] = JumpData[i];
+	}
+	if (!full)
+		free(JumpTable);
+}
+
 static int init_jump_table(void)
 #endif
 {
 	u32 i, j;
 
+#ifdef FAMEC_NO_GOTOS
+	JumpTable = malloc(0x10000 * sizeof(*JumpTable));
+#endif
 	for(i = 0x0000; i <= 0xFFFF; i += 0x0001)
 		JumpTable[0x0000 + i] = CAST_OP(0x4AFC);
 	for(i = 0x0000; i <= 0x0007; i += 0x0001)
@@ -5026,6 +5070,9 @@ static int init_jump_table(void)
 	for(i = 0x0000; i <= 0x0FFF; i += 0x0001)
 		JumpTable[0xF000 + i] = CAST_OP(0xF000);
 
+#ifdef FAMEC_NO_GOTOS
+	pack_jump_table();
+#endif
 	initialised = 1;
 	return 0;
 }
@@ -5033,13 +5080,14 @@ static int init_jump_table(void)
 #ifdef PICODRIVE_HACK
 
 #define INSTALL_IDLE(fake_op_base,real_op,detector,idle_handler,normal_handler) \
-	JumpTable[fake_op_base] = CAST_OP(idle_handler); \
-	JumpTable[fake_op_base|0x0200] = CAST_OP(normal_handler); \
-	JumpTable[real_op] = CAST_OP(detector)
+	SET_OPCODE(fake_op_base, CAST_OP(idle_handler)); \
+	SET_OPCODE(fake_op_base|0x0200, CAST_OP(normal_handler)); \
+	SET_OPCODE(real_op, CAST_OP(detector))
 
 #define UNDO_IDLE(fake_op_base,real_op,normal_handler) \
-	JumpTable[fake_op_base] = JumpTable[fake_op_base|0x0200] = CAST_OP(0x4AFC); \
-	JumpTable[real_op] = CAST_OP(normal_handler)
+	SET_OPCODE(fake_op_base, CAST_OP(0x4AFC)); \
+	SET_OPCODE(fake_op_base|0x0200, CAST_OP(0x4AFC)); \
+	SET_OPCODE(real_op, CAST_OP(normal_handler))
 
 #ifndef FAMEC_NO_GOTOS
 idle_install:

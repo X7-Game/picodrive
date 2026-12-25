@@ -147,6 +147,10 @@ void NOINLINE p32x_sh2_poll_detect(u32 a, SH2 *sh2, u32 flags, int maxcnt)
         p[(a & 0x3ffff) >> SH2_DRCBLK_RAM_SHIFT] |= 0x80;
         // mark next word too to enable poll fifo for 32bit access
         p[((a+2) & 0x3ffff) >> SH2_DRCBLK_RAM_SHIFT] |= 0x80;
+        sh2s[0].drcblk_any[(a & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] =
+        sh2s[1].drcblk_any[(a & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] = 1;
+        sh2s[0].drcblk_any[((a+2) & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] =
+        sh2s[1].drcblk_any[((a+2) & 0x3ffff) >> SH2_DRCBLK_ANY_SHIFT] = 1;
       }
 #endif
     }
@@ -1753,10 +1757,12 @@ static void REGPARM(3) sh2_write8_sdram(u32 a, u32 d, SH2 *sh2)
   u32 a1 = MEM_BE2(a & 0x3ffff);
   ((u8 *)sh2->p_sdram)[a1] = d;
 #ifdef DRC_SH2
-  u8 *p = sh2->p_drcblk_ram;
-  u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-  if (t)
-    sh2_sdram_checks(a & ~1, ((u16 *)sh2->p_sdram)[a1 / 2], sh2, t);
+  if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
+    u8 *p = sh2->p_drcblk_ram;
+    u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
+    if (t)
+      sh2_sdram_checks(a & ~1, ((u16 *)sh2->p_sdram)[a1 / 2], sh2, t);
+  }
 #endif
 }
 
@@ -1826,10 +1832,12 @@ static void REGPARM(3) sh2_write16_sdram(u32 a, u32 d, SH2 *sh2)
   u32 a1 = a & 0x3fffe;
   ((u16 *)sh2->p_sdram)[a1 / 2] = d;
 #ifdef DRC_SH2
-  u8 *p = sh2->p_drcblk_ram;
-  u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-  if (t)
-    sh2_sdram_checks(a, d, sh2, t);
+  if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
+    u8 *p = sh2->p_drcblk_ram;
+    u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
+    if (t)
+      sh2_sdram_checks(a, d, sh2, t);
+  }
 #endif
 }
 
@@ -1901,11 +1909,13 @@ static void REGPARM(3) sh2_write32_sdram(u32 a, u32 d, SH2 *sh2)
   u32 a1 = a & 0x3fffc;
   *(u32 *)((char*)sh2->p_sdram + a1) = CPU_BE2(d);
 #ifdef DRC_SH2
-  u8 *p = sh2->p_drcblk_ram;
-  u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-  u32 u = p[(a1+2) >> SH2_DRCBLK_RAM_SHIFT];
-  if (t|(u<<16))
-    sh2_sdram_checks_l(a, d, sh2, t|(u<<16));
+  if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
+    u8 *p = sh2->p_drcblk_ram;
+    u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
+    u32 u = p[(a1+2) >> SH2_DRCBLK_RAM_SHIFT];
+    if (t|(u<<16))
+      sh2_sdram_checks_l(a, d, sh2, t|(u<<16));
+  }
 #endif
 }
 

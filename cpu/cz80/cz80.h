@@ -68,7 +68,8 @@ extern "C" {
 #define PICODRIVE_HACKS			1
 #define CZ80_LITTLE_ENDIAN		CPU_IS_LE
 #define CZ80_USE_JUMPTABLE		1
-#define CZ80_BIG_FLAGS_ARRAY		1
+#define CZ80_BIG_FLAGS_ARRAY		0	// 256 KB, many cache and TLB misses
+#define CZ80_SMALL_FLAGS_ARRAY		1	// 64 bytes more than without
 //#ifdef BUILD_CPS1PSP
 //#define CZ80_ENCRYPTED_ROM		1
 //#else

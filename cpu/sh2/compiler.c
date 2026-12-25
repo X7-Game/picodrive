@@ -929,6 +929,19 @@ static struct block_link *dr_prepare_ext_branch(struct block_entry *owner, u32 p
 #endif
 }
 
+// note in which parts of the SDRAM something is marked. It's never taken back
+// for a single block, only when all blocks are removed.
+static void dr_mark_any(u32 addr, u32 end, u32 mask)
+{
+  u32 idx;
+
+  for (idx = (addr & mask) >> SH2_DRCBLK_ANY_SHIFT;
+       addr < end && idx <= mask >> SH2_DRCBLK_ANY_SHIFT; idx++) {
+    sh2s[0].drcblk_any[idx] = sh2s[1].drcblk_any[idx] = 1;
+    addr = (addr | ((1 << SH2_DRCBLK_ANY_SHIFT) - 1)) + 1;
+  }
+}
+
 static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u32 nolit)
 {
   u8 *drc_ram_blk = NULL, *lit_ram_blk = NULL;
@@ -951,6 +964,10 @@ static void dr_mark_memory(int mark, struct block_desc *block, int tcache_id, u3
       shift = SH2_DRCBLK_RAM_SHIFT;
     }
     mask = RAM_SIZE(tcache_id) - 1;
+    if (tcache_id == 0) {
+      dr_mark_any(block->addr, block->addr + block->size, mask);
+      dr_mark_any(block->addr_lit, block->addr_lit + block->size_lit, mask);
+    }
 
     // mark recompiled insns
     addr = block->addr & ~((1 << shift) - 1);
@@ -1299,6 +1316,10 @@ static void dr_flush_tcache(int tcid)
   blink_free[tcid] = NULL;
   memset(unresolved_links[tcid], 0, sizeof(*unresolved_links[0]) * HASH_TABLE_SIZE(tcid));
   memset(hash_tables[tcid], 0, sizeof(*hash_tables[0]) * HASH_TABLE_SIZE(tcid));
+
+  // both cases below clear drcblk_ram
+  memset(sh2s[0].drcblk_any, 0, sizeof(sh2s[0].drcblk_any));
+  memset(sh2s[1].drcblk_any, 0, sizeof(sh2s[1].drcblk_any));
 
   if (tcid == 0) { // ROM, RAM
     memset(Pico32xMem->drcblk_ram, 0, sizeof(Pico32xMem->drcblk_ram));

@@ -527,7 +527,7 @@ static const UINT8 lfo_pm_output[7*8][8]={ /* 7 bits meaningful (of F-NUMBER), 8
 };
 
 /* all 128 LFO PM waveforms */
-static INT32 lfo_pm_table[128*8*32]; /* 128 combinations of 7 bits meaningful (of F-NUMBER), 8 LFO depths, 32 LFO output levels per one depth */
+static UINT8 lfo_pm_table[128*8*8]; /* 128 combinations of 7 bits meaningful (of F-NUMBER), 8 LFO depths, 8 LFO output levels per one depth (the other 24 are the same, mirrored and negated) */
 
 /* register number to channel number , slot offset */
 #define OPN_CHAN(N) (N&3)
@@ -1271,13 +1271,15 @@ static INLINE UINT32 get_phase_increment(FM_SLOT *SLOT, UINT32 fnum12, UINT32 bl
 
 static UINT32 update_lfo_phase(FM_SLOT *SLOT, UINT32 freqbase, UINT32 block_fnum, UINT32 kcode)
 {
-	UINT32 fnum_lfo, incr;
+	UINT32 fnum_lfo, incr, step;
 	INT32  lfo_fn_table_index_offset;
 	UINT8  blk;
 	UINT32 fn;
 
-	fnum_lfo   = ((block_fnum & 0x7f0) >> 4) * 32 * 8;
-	lfo_fn_table_index_offset = lfo_pm_table[ fnum_lfo + crct.CH->pms + ((crct.pack>>16)&0xff) ];
+	fnum_lfo   = ((block_fnum & 0x7f0) >> 4) * 8 * 8;
+	step       = crct.pack >> 16;	/* 0-31: 0-7 up, 8-15 down, 16-31 the same below zero */
+	lfo_fn_table_index_offset = lfo_pm_table[ fnum_lfo + (crct.CH->pms>>2) + ((step&8 ? ~step : step) & 7) ];
+	if (step&16) lfo_fn_table_index_offset = -lfo_fn_table_index_offset;
 	if (lfo_fn_table_index_offset)	/* LFO phase modulation active */
 	{
 		block_fnum = block_fnum*2 + lfo_fn_table_index_offset;
@@ -1679,10 +1681,7 @@ static void init_tables(void)
 						value += lfo_pm_output[offset_fnum_bit + offset_depth][step];
 					}
 				}
-				lfo_pm_table[(fnum*32*8) + (i*32) + step   + 0] = value;
-				lfo_pm_table[(fnum*32*8) + (i*32) +(step^7)+ 8] = value;
-				lfo_pm_table[(fnum*32*8) + (i*32) + step   +16] = -value;
-				lfo_pm_table[(fnum*32*8) + (i*32) +(step^7)+24] = -value;
+				lfo_pm_table[(fnum*8*8) + (i*8) + step] = value;
 			}
 		}
 	}

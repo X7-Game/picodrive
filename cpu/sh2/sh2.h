@@ -14,6 +14,8 @@ typedef enum {
 } sh2_reg_e;
 #define	SHR_R(n)	(SHR_R0+(n))
 
+#define SH2_DRCBLK_ANY_SHIFT	9
+
 typedef struct SH2_
 {
 	// registers. this MUST correlate with enum sh2_reg_e.
@@ -89,6 +91,9 @@ typedef struct SH2_
 
 	uint8_t		data_array[0x1000]; // cache (can be used as RAM)
 	uint32_t	peri_regs[0x200/4]; // peripheral regs
+
+	// is anything marked in p_drcblk_ram for these 512 bytes of SDRAM?
+	uint8_t		drcblk_any[0x40000 >> SH2_DRCBLK_ANY_SHIFT];
 } SH2;
 
 #ifdef DRC_SH2
