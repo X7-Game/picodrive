@@ -2439,6 +2439,33 @@ static sh2_memmap ssh2_read8_map[0x80], ssh2_read16_map[0x80],  ssh2_read32_map[
 static sh2_write_handler *msh2_write8_map[0x80], *msh2_write16_map[0x80], *msh2_write32_map[0x80];
 static sh2_write_handler *ssh2_write8_map[0x80], *ssh2_write16_map[0x80], *ssh2_write32_map[0x80];
 
+// the maps for reads [from..to] have changed: do the same in the fast ones
+static void sh2_maps_changed(int from, int to)
+{
+#ifdef SH2_FAST_MAP
+  static const sh2_memmap *const maps[2][3] = {
+    { msh2_read8_map, msh2_read16_map, msh2_read32_map },
+    { ssh2_read8_map, ssh2_read16_map, ssh2_read32_map },
+  };
+  int cpu, size, i;
+
+  for (cpu = 0; cpu < 2; cpu++) {
+    for (i = from; i <= to; i++) {
+      u32 *fast = sh2s[cpu].fast_map[i];
+      for (size = 0; size < 3; size++) {
+        const sh2_memmap *m = &maps[cpu][size][i];
+        if (map_flag_set(m->addr))
+          fast[1 + size] = (m->addr << 1) | 0x80000000;
+        else {
+          fast[0] = m->addr << 1;
+          fast[1 + size] = m->mask;
+        }
+      }
+    }
+  }
+#endif
+}
+
 void Pico32xSwapDRAM(int b)
 {
   cpu68k_map_read_mem(0x840000, 0x85ffff, Pico32xMem->dram[b], 0);
@@ -2455,6 +2482,9 @@ void Pico32xSwapDRAM(int b)
   ssh2_read8_map[0x04/2].addr  = ssh2_read8_map[0x24/2].addr  =
   ssh2_read16_map[0x04/2].addr = ssh2_read16_map[0x24/2].addr =
   ssh2_read32_map[0x04/2].addr = ssh2_read32_map[0x24/2].addr = MAP_MEMORY(Pico32xMem->dram[b]);
+
+  sh2_maps_changed(0x04/2, 0x04/2);
+  sh2_maps_changed(0x24/2, 0x24/2);
 
   // convenience ptrs
   msh2.p_dram  = ssh2.p_dram  = Pico32xMem->dram[b];
@@ -2479,6 +2509,8 @@ static void bank_switch_rom_sh2(void)
     ssh2_read16_map[0x02/2].addr = ssh2_read16_map[0x22/2].addr = MAP_HANDLER(sh2_read16_rom);
     ssh2_read32_map[0x02/2].addr = ssh2_read32_map[0x22/2].addr = MAP_HANDLER(sh2_read32_rom);
   }
+  sh2_maps_changed(0x02/2, 0x02/2);
+  sh2_maps_changed(0x22/2, 0x22/2);
 }
 
 void PicoMemSetup32x(void)
@@ -2619,6 +2651,8 @@ void PicoMemSetup32x(void)
   ssh2_read8_map[0xc0/2].addr  =
   ssh2_read16_map[0xc0/2].addr =
   ssh2_read32_map[0xc0/2].addr = MAP_MEMORY(ssh2.data_array);
+
+  sh2_maps_changed(0, ARRAY_SIZE(msh2_read8_map) - 1);
 
   // map DRAM area, both 68k and SH2
   Pico32xSwapDRAM((Pico32x.vdp_regs[0x0a / 2] & P32XV_FS) ^ P32XV_FS);

@@ -5368,6 +5368,21 @@ static void sh2_generate_utils(void)
   host_arg2reg(arg2, 2);
   host_arg2reg(arg3, 3);
 
+#ifdef SH2_FAST_MAP
+  emith_flush();
+  sh2_drc_read32 = (void *)tcache_ptr;
+  emith_sh2_fast_read(2);
+  sh2_drc_read16 = (void *)tcache_ptr;
+  emith_sh2_fast_read(1);
+  sh2_drc_read8 = (void *)tcache_ptr;
+  emith_sh2_fast_read(0);
+  sh2_drc_write32 = (void *)tcache_ptr;
+  emith_sh2_fast_write(2);
+  sh2_drc_write16 = (void *)tcache_ptr;
+  emith_sh2_fast_write(1);
+  sh2_drc_write8 = (void *)tcache_ptr;
+  emith_sh2_fast_write(0);
+#else
   // sh2_drc_write8(u32 a, u32 d)
   sh2_drc_write8 = (void *)tcache_ptr;
   emith_ctx_read_ptr(arg2, offsetof(SH2, write8_tab));
@@ -5429,6 +5444,8 @@ static void sh2_generate_utils(void)
   emith_move_r_r_ptr(arg1, CONTEXT_REG);
   emith_abijump_reg(arg2);
   emith_flush();
+
+#endif
 
   // sh2_drc_poll_skip(void), with the cycles of a turn in arg1
   sh2_drc_poll_skip = (void *)tcache_ptr;

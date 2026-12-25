@@ -16,6 +16,13 @@ typedef enum {
 
 #define SH2_DRCBLK_ANY_SHIFT	9
 
+// little endian MIPS32R2 with the DSP instructions: translated code has faster
+// helpers for memory accesses, which use a memory map of their own
+#if defined(DRC_SH2) && defined(__mips_dsp) && defined(__MIPSEL__) && \
+	__mips_isa_rev >= 2 && _MIPS_SIM == _ABIO32
+#define SH2_FAST_MAP
+#endif
+
 typedef struct SH2_
 {
 	// registers. this MUST correlate with enum sh2_reg_e.
@@ -99,6 +106,12 @@ typedef struct SH2_
 
 	// is anything marked in p_drcblk_ram for these 512 bytes of SDRAM?
 	uint8_t		drcblk_any[0x40000 >> SH2_DRCBLK_ANY_SHIFT];
+
+#ifdef SH2_FAST_MAP
+	// for each 32 MB: where it is, and the address masks for reads of 8, 16
+	// and 32 bits (or the read handler, with the highest bit set)
+	uint32_t	fast_map[0x80][4] ALIGNED(32);
+#endif
 } SH2;
 
 #ifdef DRC_SH2
