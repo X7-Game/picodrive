@@ -1,3 +1,94 @@
+picodrive, X7 Game's fork
+=========================
+
+The Sega core of [X7 Game](https://github.com/MarsInsanity/X7Game), a firmware
+for the R36SX handheld (MIPS 74Kc at 900 MHz, one core). It is
+[libretro/picodrive](https://github.com/libretro/picodrive) together with the
+newest changes of the author's repository,
+[irixxxx/picodrive](https://github.com/irixxxx/picodrive) at `ea492cc`, and
+32X games run about 1.6 times as fast on that CPU. Games run the same as
+before, and save states keep their format.
+
+The original's readme is [below](#the-originals-readme).
+
+## Speed
+
+Frames per second with no frame limit, every frame drawn, and nothing going to
+the screen or the speaker. Slow parts of the games, 600 frames each, measured
+on the R36SX. "Original" is libretro/picodrive at `1890c29`. The option is
+`picodrive_pwm_irq_opt`, see below.
+
+| Game | Original | Fork | | With the option | |
+|---|---|---|---|---|---|
+| Kolibri | 43 | 76 | +75% | 93 | +115% |
+| Star Wars Arcade | 43 | 59 | +35% | 66 | +53% |
+| After Burner Complete | 48 | 65 | +36% | 64 | +34% |
+| Darxide | 52 | 83 | +59% | 83 | +59% |
+| Primal Rage | 56 | 98 | +73% | 98 | +74% |
+| Mortal Kombat II | 57 | 101 | +76% | 115 | +100% |
+| Virtua Fighter | 58 | 78 | +35% | 75 | +30% |
+| Virtua Racing Deluxe | 64 | 92 | +44% | 90 | +41% |
+| Motocross Championship | 64 | 117 | +84% | 116 | +83% |
+| Spider-Man - Web of Fire | 64 | 101 | +59% | 106 | +66% |
+| Knuckles' Chaotix | 65 | 92 | +42% | 97 | +50% |
+| Space Harrier | 68 | 97 | +43% | 97 | +43% |
+| WWF WrestleMania | 75 | 107 | +42% | 108 | +43% |
+| NBA Jam TE | 77 | 116 | +51% | 117 | +51% |
+| T-MEK | 78 | 121 | +54% | 126 | +61% |
+| RBI Baseball '95 | 87 | 283 | +225% | 283 | +225% |
+| Doom | 99 | 172 | +74% | 170 | +72% |
+| **Average** | | | **+61%** | | **+66%** |
+
+## What is different
+
+* **SH2:** the translated code reads and writes memory with short MIPS helpers
+  instead of calls to C functions. When an SH2 waits for the other one, the
+  turns of its loop that can only read the same again are left out.
+* **32X picture:** it is joined with the Mega Drive's while that is drawn, four
+  pixels at a time. Fills of the frame buffer work in whole cache lines.
+* **Sound:** the FM chip has a loop for each of its eight algorithms, and
+  writes that change nothing no longer cut the sound into small pieces. Silent
+  PSG channels cost nothing.
+* **Mega Drive picture:** a row of a tile is drawn four pixels at once with the
+  DSP instructions.
+* **Memory:** some tables are a lot smaller, 580 KB in all.
+* **Order:** functions and variables lie in memory in an order that suits the
+  caches of the MIPS 74K (`platform/libretro/order-mips.ld`).
+* **Core options:** "Input Device 1" and "2" still work; the author's newest
+  version has dropped them. New is **PWM IRQ optimization**
+  (`picodrive_pwm_irq_opt`), off by default: 32X games that fill the whole
+  sound buffer may prepare up to three samples per interrupt. The menu of the
+  standalone version has it too. In a test with 33 games the sound came a few
+  milliseconds earlier or later in 11 of them, and was the same otherwise.
+* **Save states** have the format of libretro/picodrive at `1890c29`, in both
+  directions. States of Sega Pico games no longer crash after a restart.
+* **Fixed:** 68000 sums of 64 bits lost a carry. QuackShot (World) (Rev A)
+  starts, and on the Game Gear Micro Machines 2, The Majors Pro Baseball, World
+  Series Baseball (Rev A) and World Series Baseball '95.
+
+Pictures, sound and memory were compared bit by bit with the version before
+the speedups, in 335 games of all systems but the Sega CD. That was only tried
+with a test disc.
+
+## Building the libretro core
+
+    git submodule update --init --recursive
+    make -f Makefile.libretro platform=unix CC="mipsel-linux-gcc -mtune=74kf2_1 -mdspr2 -DMIPS_PREF30"
+
+Leave out `-mdspr2` for a CPU without revision 2 of the DSP ASE, and
+`-DMIPS_PREF30` for one whose cache lines aren't 32 bytes. The order of the
+functions needs GNU ld 2.43 or later; the makefile leaves it out with an older
+one. Other CPUs get the author's code where the new parts are only for MIPS.
+
+## Licence
+
+PicoDrive's own licence, see [COPYING](COPYING). It doesn't allow commercial
+use, and neither does MAME's old licence, which the SH2 core is under. The
+changes in this fork are under the same licences.
+
+The original's readme
+=====================
+
 This is yet another SEGA 8 bit and 16 bit console emulator.
 
 It can run games developed for most consumer hardware released
