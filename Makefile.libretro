@@ -60,6 +60,17 @@ ifeq ($(platform), unix)
 	fpic := -fPIC
 	SHARED := -shared
 	CFLAGS += -DFAMEC_NO_GOTOS
+	# On MIPS, functions and variables are in an order that suits the 74K's
+	# caches, if the linker can do that (GNU ld since 2.43). The code is smaller
+	# with -O2; the Makefile has the files that are worth -O3.
+	ifneq (,$(findstring mips,$(shell $(CC) -dumpmachine)))
+	ifneq (,$(shell $(CC) -Wl,--help 2>/dev/null | grep -e --section-ordering-file))
+		CFLAGS += -ffunction-sections -fdata-sections -fno-common -falign-functions=32 -fvisibility=hidden
+		SHARED += -Wl,--section-ordering-file=platform/libretro/order-mips.ld
+		NO_ALIGN_FUNCTIONS = 1
+		OPT_LEVEL = -O2
+	endif
+	endif
 ifneq ($(findstring SunOS,$(shell uname -a)),)
 	CC=gcc
 endif
@@ -704,7 +715,7 @@ else
 		CFLAGS += -O2 -DNDEBUG
 		CXXFLAGS += -O2 -DNDEBUG
 	else
-		CFLAGS += -O3 -DNDEBUG
+		CFLAGS += $(or $(OPT_LEVEL),-O3) -DNDEBUG
 		CXXFLAGS += -O3 -DNDEBUG
 	endif
 endif

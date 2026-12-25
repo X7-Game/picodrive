@@ -500,6 +500,9 @@ pico/cd/cd_file.o: CFLAGS += -fno-strict-aliasing
 pico/cd/pcm.o: CFLAGS += -fno-strict-aliasing
 pico/cd/LC89510.o: CFLAGS += -fno-strict-aliasing
 pico/cd/gfx_cd.o: CFLAGS += -fno-strict-aliasing
+ifeq (-O2,$(OPT_LEVEL))
+pico/draw.o pico/32x/draw.o pico/32x/32x.o pico/sound/ym2612.o: CFLAGS += -O3
+endif
 ifeq (1,$(use_sh2drc))
 ifneq (,$(findstring -flto,$(CFLAGS)))
 # if using the DRC, some files directly use the DRC register for SH2 SR
