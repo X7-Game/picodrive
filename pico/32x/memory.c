@@ -327,6 +327,12 @@ void REGPARM(2) p32x_sh2_poll_skip(SH2 *sh2, int cycles)
   int turns = sh2->poll_same;
   int left = SH2_SR_CUR(sh2) >> 12; // no turn begins if this is negative
 
+  if (turns == SH2_POLL_SAME_SLICE) {
+    // nothing stops this SH2 before its time is over, and no polls are counted
+    if (left >= 0 && cycles > 2)
+      sh2_burn_cycles(sh2, (left / cycles + 1) * cycles);
+    return;
+  }
   if (turns <= 0 || left < 0 || sh2_not_polling(sh2) ||
       (sh2->state & (SH2_STATE_CPOLL|SH2_STATE_VPOLL|SH2_STATE_RPOLL)))
     return;

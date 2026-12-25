@@ -322,6 +322,12 @@ u32 REGPARM(2) sh2_peripheral_read8(u32 a, SH2 *sh2)
     // abused as comm area
     p32x_sh2_poll_detect(a, sh2, SH2_STATE_CPOLL, 3);
   }
+#ifdef DRC_SH2
+  else if (a == 0x04)
+    // SSR: waiting for the other SH2 to send something (RBI Baseball '95).
+    // That comes in when the other one runs
+    sh2->poll_same = SH2_POLL_SAME_SLICE;
+#endif
   return d;
 }
 

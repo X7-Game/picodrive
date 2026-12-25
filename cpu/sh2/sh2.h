@@ -100,6 +100,7 @@ typedef struct SH2_
 	uint32_t	peri_regs[0x200/4]; // peripheral regs
 
 	// a read by a poll loop tells how many more of them would get the same
+#define SH2_POLL_SAME_SLICE	0x7fffffff	// poll_same: as long as this SH2 runs
 	int		poll_same;
 	int		poll_wait;	// bus wait cycles of such a read
 	int		poll_fake;	// it counts vdp_fbcr_fake up

@@ -5449,8 +5449,13 @@ static void sh2_generate_utils(void)
 
   // sh2_drc_poll_skip(void), with the cycles of a turn in arg1
   sh2_drc_poll_skip = (void *)tcache_ptr;
+  emith_ctx_read(arg0, offsetof(SH2, poll_same));
+  emith_cmp_r_imm(arg0, 0);
+  EMITH_JMP_START(DCOND_EQ); // nothing to leave out
   emith_move_r_r_ptr(arg0, CONTEXT_REG);
   emith_abijump(p32x_sh2_poll_skip);
+  EMITH_JMP_END(DCOND_EQ);
+  emith_ret();
   emith_flush();
 
   // d = sh2_drc_read8_poll(u32 a)
