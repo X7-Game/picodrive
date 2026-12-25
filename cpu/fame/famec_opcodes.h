@@ -14415,8 +14415,7 @@ OPCODE(0x4080)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	DREGu32((Opcode >> 0) & 7) = res;
 RET(6)
@@ -14434,8 +14433,7 @@ OPCODE(0x4090)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) | (src >> 1) | (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14455,8 +14453,7 @@ OPCODE(0x4098)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14476,8 +14473,7 @@ OPCODE(0x40A0)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14497,8 +14493,7 @@ OPCODE(0x40A8)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14518,8 +14513,7 @@ OPCODE(0x40B0)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14538,8 +14532,7 @@ OPCODE(0x40B8)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14558,8 +14551,7 @@ OPCODE(0x40B9)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14579,8 +14571,7 @@ OPCODE(0x409F)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -14600,8 +14591,7 @@ OPCODE(0x40A7)
 	res = -src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
 	flag_V = (res & src) >> 24;
-flag_X = flag_C = (res?1:0)<<8;
-//	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = (src | res) >> 23;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
 	POST_IO
@@ -29588,7 +29578,7 @@ OPCODE(0x9180)
 	dst = DREGu32((Opcode >> 9) & 7);
 	res = dst - src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = ((src & res) | (~dst & (src | res))) >> 23;
 	flag_V = ((src ^ dst) & (res ^ dst)) >> 24;
 	flag_N = res >> 24;
 	DREGu32((Opcode >> 9) & 7) = res;
@@ -29654,7 +29644,7 @@ OPCODE(0x9188)
 	READ_LONG_F(adr, dst)
 	res = dst - src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = ((src & res) | (~dst & (src | res))) >> 23;
 	flag_V = ((src ^ dst) & (res ^ dst)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
@@ -29721,7 +29711,7 @@ OPCODE(0x918F)
 	READ_LONG_F(adr, dst)
 	res = dst - src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = ((src & res) | (~dst & (src | res))) >> 23;
 	flag_V = ((src ^ dst) & (res ^ dst)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
@@ -29788,7 +29778,7 @@ OPCODE(0x9F88)
 	READ_LONG_F(adr, dst)
 	res = dst - src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = ((src & res) | (~dst & (src | res))) >> 23;
 	flag_V = ((src ^ dst) & (res ^ dst)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
@@ -29855,7 +29845,7 @@ OPCODE(0x9F8F)
 	READ_LONG_F(adr, dst)
 	res = dst - src - ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & res & 1) + (src >> 1) + (res >> 1)) >> 23;
+	flag_X = flag_C = ((src & res) | (~dst & (src | res))) >> 23;
 	flag_V = ((src ^ dst) & (res ^ dst)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
@@ -35919,7 +35909,7 @@ OPCODE(0xD180)
 	dst = DREGu32((Opcode >> 9) & 7);
 	res = dst + src + ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & dst & 1) + (src >> 1) + (dst >> 1)) >> 23;
+	flag_X = flag_C = ((src & dst) | (~res & (src | dst))) >> 23;
 	flag_V = ((src ^ res) & (dst ^ res)) >> 24;
 	flag_N = res >> 24;
 	DREGu32((Opcode >> 9) & 7) = res;
@@ -35985,7 +35975,7 @@ OPCODE(0xD188)
 	READ_LONG_F(adr, dst)
 	res = dst + src + ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & dst & 1) + (src >> 1) + (dst >> 1)) >> 23;
+	flag_X = flag_C = ((src & dst) | (~res & (src | dst))) >> 23;
 	flag_V = ((src ^ res) & (dst ^ res)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
@@ -36052,7 +36042,7 @@ OPCODE(0xD18F)
 	READ_LONG_F(adr, dst)
 	res = dst + src + ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & dst & 1) + (src >> 1) + (dst >> 1)) >> 23;
+	flag_X = flag_C = ((src & dst) | (~res & (src | dst))) >> 23;
 	flag_V = ((src ^ res) & (dst ^ res)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
@@ -36119,7 +36109,7 @@ OPCODE(0xDF88)
 	READ_LONG_F(adr, dst)
 	res = dst + src + ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & dst & 1) + (src >> 1) + (dst >> 1)) >> 23;
+	flag_X = flag_C = ((src & dst) | (~res & (src | dst))) >> 23;
 	flag_V = ((src ^ res) & (dst ^ res)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
@@ -36186,7 +36176,7 @@ OPCODE(0xDF8F)
 	READ_LONG_F(adr, dst)
 	res = dst + src + ((flag_X >> 8) & 1);
 	flag_NotZ |= res;
-	flag_X = flag_C = ((src & dst & 1) + (src >> 1) + (dst >> 1)) >> 23;
+	flag_X = flag_C = ((src & dst) | (~res & (src | dst))) >> 23;
 	flag_V = ((src ^ res) & (dst ^ res)) >> 24;
 	flag_N = res >> 24;
 	WRITE_LONG_F(adr, res)
