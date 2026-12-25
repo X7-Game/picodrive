@@ -197,8 +197,56 @@ TileFlipMaker_(pix_func,m)
 #define pix_just_write(x) \
   if (likely(t)) pd[x]=pal|t
 
+#if defined(__mips_dsp) && CPU_IS_LE
+// 4 pixels at once with the DSP instructions of MIPS: takes the same time for
+// all tiles, about as long as TileNormMaker for one without transparent pixels
+
+// the pixels != 0 in v at pd, which may be unaligned
+#define TilePut4(pd, v, pal4) {                                \
+  typedef struct { unsigned char b[4]; } px4;                  \
+  u32 o_, v_ = (v);                                            \
+  __asm__ ("lwl         %0, 3(%3)\n\t"                         \
+           "lwr         %0, 0(%3)\n\t"                         \
+           "cmpu.eq.qb  %1, $0\n\t"                            \
+           "or          %1, %1, %4\n\t"                        \
+           "pick.qb     %1, %0, %1\n\t"                        \
+           "swl         %1, 3(%3)\n\t"                         \
+           "swr         %1, 0(%3)"                             \
+           : "=&r"(o_), "+&r"(v_), "+m"(*(px4 *)(pd))          \
+           : "r"(pd), "r"(pal4));                              \
+}
+
+static inline __attribute__((always_inline))
+void TileNorm(unsigned char *pd, unsigned int pack, unsigned char pal)
+{
+  u32 a, b, pal4 = pal * 0x01010101;
+
+  // the pixels are in the bits 12-15, 8-11, 4-7, 0-3, 28-31, 24-27, ...
+  __asm__ ("wsbh          %0, %0" : "+r"(pack));
+  __asm__ ("preceu.ph.qbr %0, %1" : "=r"(a) : "r"(pack));
+  __asm__ ("preceu.ph.qbl %0, %1" : "=r"(b) : "r"(pack));
+  a = (a >> 4 | a << 8) & 0x0f0f0f0f;
+  b = (b >> 4 | b << 8) & 0x0f0f0f0f;
+  TilePut4(pd,   a, pal4);
+  TilePut4(pd+4, b, pal4);
+}
+
+static inline __attribute__((always_inline))
+void TileFlip(unsigned char *pd, unsigned int pack, unsigned char pal)
+{
+  u32 a, b, pal4 = pal * 0x01010101;
+
+  __asm__ ("preceu.ph.qbl %0, %1" : "=r"(a) : "r"(pack));
+  __asm__ ("preceu.ph.qbr %0, %1" : "=r"(b) : "r"(pack));
+  a = (a | a << 4) & 0x0f0f0f0f;
+  b = (b | b << 4) & 0x0f0f0f0f;
+  TilePut4(pd,   a, pal4);
+  TilePut4(pd+4, b, pal4);
+}
+#else
 TileNormMaker(TileNorm, pix_just_write)
 TileFlipMaker(TileFlip, pix_just_write)
+#endif
 
 #ifndef _ASM_DRAW_C
 
@@ -339,6 +387,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 {									\
   unsigned char *pd = Pico.est.HighCol;					\
   u32 *hc = ts->hc;							\
+  const u16 *nt = PicoMem.vram + ts->nametab;				\
   int tilex, dx, ty, cells;						\
   u32 code, oldcode = -1, blank = -1; /* The tile we know is blank */	\
   u32 pal = 0, pack = 0, sh, mask = ~0;					\
@@ -353,7 +402,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 									\
 /*  int force = (plane_sh&LF_FORCE) << 13; */				\
   if (dx & 7) {								\
-    code = PicoMem.vram[ts->nametab + (tilex & ts->xmask)];		\
+    code = nt[tilex & ts->xmask];					\
 /*    code &= ~force; *//* forced always draw everything */		\
 									\
     mask = 0xffffffff<<((dx&7)*4);					\
@@ -366,7 +415,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 									\
   for (; cells > 0; dx+=8, tilex++, cells--)				\
   {									\
-    code = PicoMem.vram[ts->nametab + (tilex & ts->xmask)];		\
+    code = nt[tilex & ts->xmask];					\
 /*    code &= ~force; *//* forced always draw everything */		\
 									\
     if (code != blank || ((code & 0x8000) && sh))			\
@@ -374,7 +423,7 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
   }									\
 									\
   if (dx & 7) {								\
-    code = PicoMem.vram[ts->nametab + (tilex & ts->xmask)];		\
+    code = nt[tilex & ts->xmask];					\
 /*    code &= ~force; *//* forced always draw everything */		\
 									\
     if (code != blank || ((code & 0x8000) && sh)) {			\
