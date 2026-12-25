@@ -1977,10 +1977,15 @@ static __inline__ void emith_sh2_fast_write(int size)
 #define emith_invert_cond(cond) \
 	((cond) ^ 1)
 
+#if __mips_isa_rev >= 2
+#define emith_clr_t_cond(sr) \
+	((void)sr)	// emith_set_t_cond replaces it
+#else
 static void emith_clr_t_cond(int sr)
 {
   emith_bic_r_imm(sr, T);
 }
+#endif
 
 static void emith_set_t_cond(int sr, int cond)
 {
@@ -2004,6 +2009,10 @@ static void emith_set_t_cond(int sr, int cond)
     if (r == Z0) {
       if (b == MIPS_BEQ || b == MIPS_BLE || b == MIPS_BGE)
         emith_or_r_imm(sr, T);
+#if __mips_isa_rev >= 2
+      else
+        EMIT(MIPS_INS_IMM(sr, Z0, 0, 1));
+#endif
       return;
     } else if (r == FC)
       val++, inv = (b == MIPS_BEQ);
@@ -2025,12 +2034,23 @@ static void emith_set_t_cond(int sr, int cond)
                   EMIT(MIPS_SLTU_REG(AT,Z0,AT)); r=AT; val++; break;
       }
   }
+#if __mips_isa_rev >= 2
+  if (val) {
+    if (inv) {
+      EMIT(MIPS_XOR_IMM(AT, r, 1)); r=AT;
+    }
+    EMIT(MIPS_INS_IMM(sr, r, 0, 1));
+    return;
+  }
+  EMIT(MIPS_INS_IMM(sr, Z0, 0, 1));
+#else
   if (val) {
     emith_or_r_r(sr, r);
     if (inv)
       emith_eor_r_imm(sr, T);
     return;
   }
+#endif
 
   // can't obtain result directly, use presumably slower jump !cond + or sr,T
   b = emith_invert_branch(b);
