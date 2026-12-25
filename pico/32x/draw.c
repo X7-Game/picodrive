@@ -579,6 +579,14 @@ static void FinalizeLineMerge32x(int sh, int line, struct PicoEState *est)
 
   PicoDrawUpdateHighPal();
 
+  // get the start of the next line's pixels while the MD draws that line
+  {
+    const char *next = (char *)(dram + dram[line+1]);
+    PRELOAD(next);
+    PRELOAD(next + 32);
+    PRELOAD(next + 64);
+  }
+
   if ((Pico32x.vdp_regs[0] & P32XV_Mx) == 2) { // Direct Color Mode
     p32x += shift;
     if ((uintptr_t)p32x & 3)

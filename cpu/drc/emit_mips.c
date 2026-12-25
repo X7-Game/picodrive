@@ -1741,7 +1741,7 @@ static __inline__ void emith_sh2_fast_write(int size)
 		offsetof(SH2, write16_tab), offsetof(SH2, write32_tab) };
 	const u32 op = (size == 0 ? OP_SB : size == 1 ? OP_SH : OP_SW);
 	const int d = (size == 2 ? T4 : A1);	// data in host order
-	u32 *l_dram, *l_da, *l_other, *l_code, *l_code_da, *l_over = NULL;
+	u32 *l_dram, *l_da, *l_other, *l_any, *l_code, *l_code_da, *l_over = NULL;
 
 // rt = offset of address A0 in a piece of memory of 2^bits
 #define EMIT_OFFSET(rt, bits) do { \
@@ -1765,8 +1765,19 @@ static __inline__ void emith_sh2_fast_write(int size)
 	EMIT_RAW(MIPS_LBU(T2, T2, offsetof(SH2, drcblk_any)));
 	EMIT_RAW(MIPS_LW(T3, CONTEXT_REG, offsetof(SH2, p_sdram)));
 	EMIT_DATA();
-	EMIT_RAW_B(l_code, MIPS_BNE, T2, Z0);
+	EMIT_RAW_B(l_any, MIPS_BNE, T2, Z0);
 	EMIT_RAW(MIPS_ADD_REG(T3, T3, T1));
+	EMIT_RAW(MIPS_JR(LR));
+	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
+
+	// there's something nearby, but is it right here?
+	LABEL_AT(l_any);
+	EMIT_RAW(MIPS_LW(T2, CONTEXT_REG, offsetof(SH2, p_drcblk_ram)));
+	EMIT_RAW(MIPS_LSR_IMM(T1, T1, SH2_DRCBLK_RAM_SHIFT));
+	EMIT_RAW(MIPS_ADD_REG(T2, T2, T1));
+	EMIT_RAW(MIPS_OP_IMM(size == 2 ? OP_LHU : OP_LBU, T2, T2, 0));
+	EMIT_RAW_B(l_code, MIPS_BNE, T2, Z0);
+	EMIT_RAW(MIPS_NOP);
 	EMIT_RAW(MIPS_JR(LR));
 	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
 
