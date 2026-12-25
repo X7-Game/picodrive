@@ -193,6 +193,9 @@ static int PicoFrameHints(void)
 
   if (!skip)
   {
+#ifdef PICO_32X
+    p32x_render_start();
+#endif
     if (Pico.est.DrawScanline < y)
       PicoVideoSync(-1);
 #ifdef DRAW_FINISH_FUNC

@@ -1974,6 +1974,31 @@ void PicoDrawBgcDMA(u16 *base, u32 source, u32 mask, int dlen, int sl)
     est->rendstatus |= PDRAW_BGC_DMA;
 }
 
+// From here on, the lines are drawn into a line buffer that stays in the cache,
+// and finalize() makes the finished pixels of both the MD and the 32X from it.
+static void (*FinalizeLineOld)(int sh, int line, struct PicoEState *est);
+static int HighColIncrementOld;
+
+void PicoDrawMergeStart(void (*finalize)(int sh, int line, struct PicoEState *est))
+{
+  static unsigned char col[8+320+8] ALIGNED(32);
+
+  FinalizeLineOld = FinalizeLine;
+  HighColIncrementOld = HighColIncrement;
+  FinalizeLine = finalize;
+  HighColIncrement = 0;
+  Pico.est.HighCol = col;
+}
+
+void PicoDrawMergeEnd(void)
+{
+  int offs = (240-rendlines) >> 1;
+
+  FinalizeLine = FinalizeLineOld;
+  HighColIncrement = HighColIncrementOld;
+  Pico.est.HighCol = HighColBase + (offs + Pico.est.DrawScanline) * HighColIncrement;
+}
+
 // also works for fast renderer
 void PicoDrawUpdateHighPal(void)
 {

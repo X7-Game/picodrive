@@ -2932,6 +2932,10 @@ void retro_init(void)
 #elif defined(RENDER_GSKIT_PS2)
    vout_buf = memalign(4096, VOUT_MAX_WIDTH * VOUT_MAX_HEIGHT * 2);
    retro_palette = memalign(128, gsKit_texture_size_ee(16, 16, GS_PSM_CT16));
+#elif defined(__linux__)
+   // whole cache lines, so that the renderers needn't read them before writing
+   if (posix_memalign(&vout_buf, 64, VOUT_MAX_WIDTH * VOUT_MAX_HEIGHT * 2))
+      vout_buf = NULL;
 #else
    vout_buf = malloc(VOUT_MAX_WIDTH * VOUT_MAX_HEIGHT * 2);
 #endif

@@ -323,8 +323,45 @@ void Pico32xDrawSync(SH2 *sh2)
   }
 }
 
+// Most of the time the whole MD picture is drawn at the end of the frame. By then
+// all CPUs are there, and nothing can change the 32X layer anymore. So, instead of
+// drawing all the MD lines first and then the 32X layer on top of them, each line
+// is merged right away, while its MD pixels are still in the cache.
+static int merging;
+
+static void p32x_render_start(void)
+{
+  struct PicoEState *est = &Pico.est;
+
+  if (PicoIn.skipFrame || (Pico.video.debug_p & PVD_KILL_32X) ||
+      rendlines != ((Pico.video.reg[1] & 8) ? 240 : 224) ||
+      Pico32x.sync_line > est->DrawScanline || est->DrawScanline >= rendlines)
+    return;
+
+  if (!PicoDraw32xMergeStart())
+    return;
+
+  // the lines drawn up to now still need the 32X layer
+  if (Pico32x.sync_line < est->DrawScanline) {
+    void *dest = est->DrawLineDest;
+    int incr = est->DrawLineDestIncr;
+    Pico32xRenderSync(est->DrawScanline-1);
+    est->DrawLineDest = dest;
+    est->DrawLineDestIncr = incr;
+  }
+  merging = 1;
+}
+
 static void p32x_render_frame(void)
 {
+  if (merging) {
+    PicoDrawMergeEnd();
+    Pico32x.sync_line = Pico.est.DrawScanline;
+    merging = 0;
+    if (Pico32x.sync_line >= rendlines)
+      return;
+  }
+
   if (Pico32xDrawMode != PDM32X_OFF && !PicoIn.skipFrame)
     Pico32xRenderSync(rendlines-1);
   Pico32x.sync_line = rendlines;

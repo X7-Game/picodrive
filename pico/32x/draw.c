@@ -457,6 +457,178 @@ do_it:
   DrawLineDest32x = Pico.est.DrawLineDest;
 }
 
+// ----------------------------------------------------------------------------
+// Both layers of a line at once, see p32x_render_start(). In most groups of 4
+// pixels one layer covers the other one completely, or all of the 32X pixels
+// are the same (transparent, mostly).
+
+#if CPU_IS_LE
+#if defined(__mips__) && defined(MIPS_PREF30)
+// The 32 bytes at p are about to be overwritten: get them into the cache without
+// reading them from memory. Only for CPUs with cache lines of 32 bytes.
+#define PREPARE32(p) __asm__ volatile("pref 30, 0(%0)" : : "r" (p) : "memory")
+#else
+#define PREPARE32(p) (void)(p)
+#endif
+#ifdef __GNUC__
+#define PRELOAD(p) __builtin_prefetch(p, 0, 1)
+#else
+#define PRELOAD(p) (void)(p)
+#endif
+
+#define PXPRIO2       (PXPRIO * 0x10001u)
+// palette entry for the pixel in bits n..n+7 of v
+#define PAL(pal, v, n) (*(u16 *)((u8 *)(pal) + (((n) ? (v) >> ((n)-(n>0)) : (v) << 1) & 0x1fe)))
+// x has 6 bits in each byte: are all of the bytes != 0?
+#define NONZERO4(x)   ((((x) + 0x7f7f7f7f) & 0x80808080) == 0x80808080)
+
+// the MD pixels m, 2 by 2
+#define MD_ONLY(d, m) \
+  d[0] = PAL(palmd, m,  0) | PAL(palmd, m,  8) << 16; \
+  d[1] = PAL(palmd, m, 16) | PAL(palmd, m, 24) << 16
+
+// 32X pixels a, b where they have priority (p), or where the MD background is
+#define MIXED(d, m, x, a, b, pa, pb, p) \
+  ((u16 *)d)[0] = (pa & (p)      ) || !(x & 0x000000ff) ? a       : PAL(palmd, m,  0); \
+  ((u16 *)d)[1] = (pa & (p) << 16) || !(x & 0x0000ff00) ? a >> 16 : PAL(palmd, m,  8); \
+  ((u16 *)d)[2] = (pb & (p)      ) || !(x & 0x00ff0000) ? b       : PAL(palmd, m, 16); \
+  ((u16 *)d)[3] = (pb & (p) << 16) || !(x & 0xff000000) ? b >> 16 : PAL(palmd, m, 24)
+
+// packed pixel mode
+static void merge_line_pp(u32 *d, const u32 *p32x, const u32 *pmd, u32 mdbg)
+{
+  const unsigned short *pal = Pico32xMem->pal_native;
+  const unsigned short *palmd = Pico.est.HighPal;
+  const u32 bg4 = mdbg * 0x01010101;
+  int i, k;
+
+  for (i = 320/16; i > 0; i--) {
+    PREPARE32(d);
+    PRELOAD(p32x + 96/4);
+    for (k = 4; k > 0; k--, d += 2) {
+      u32 w = *p32x++, m = *pmd++;
+      u32 x = (m ^ bg4) & 0x3f3f3f3f; // 0 for MD background
+      u32 a, b;
+
+      if (w == ((w >> 8) | (w << 24))) {
+        a = PAL(pal, w, 0);
+        b = a |= a << 16;
+        if (x == 0 || (a & PXPRIO)) {
+          d[0] = d[1] = a;
+          continue;
+        }
+        if (likely(NONZERO4(x))) {
+          MD_ONLY(d, m);
+          continue;
+        }
+      } else {
+        a = PAL(pal, w,  8) | PAL(pal, w,  0) << 16;
+        b = PAL(pal, w, 24) | PAL(pal, w, 16) << 16;
+        if (x == 0 || (a & b & PXPRIO2) == PXPRIO2) {
+          d[0] = a, d[1] = b;
+          continue;
+        }
+        if (((a | b) & PXPRIO2) == 0 && NONZERO4(x)) {
+          MD_ONLY(d, m);
+          continue;
+        }
+      }
+      MIXED(d, m, x, a, b, a, b, PXPRIO);
+    }
+  }
+}
+
+// direct color mode
+static void merge_line_dc(u32 *d, const u32 *p32x, const u32 *pmd, u32 mdbg, u32 inv)
+{
+  const u32 mr = 0x001f001f;
+  const u32 mg = 0x03e003e0;
+  const u32 mb = 0x7c007c00;
+  const u32 mp = 0x00000000;
+  const unsigned short *palmd = Pico.est.HighPal;
+  const u32 bg4 = mdbg * 0x01010101;
+  int i, k;
+
+  for (i = 320/16; i > 0; i--) {
+    PREPARE32(d);
+    PRELOAD(p32x + 96/4);
+    for (k = 4; k > 0; k--, d += 2) {
+      u32 a = *p32x++, b = *p32x++, m = *pmd++;
+      u32 x = (m ^ bg4) & 0x3f3f3f3f; // 0 for MD background
+
+      if (x != 0) {
+        u32 pa = (a ^ inv) & 0x80008000;
+        u32 pb = (b ^ inv) & 0x80008000;
+        if ((pa & pb) != 0x80008000) {
+          if ((pa | pb) == 0 && NONZERO4(x)) {
+            MD_ONLY(d, m);
+          } else {
+            a = PXCONV(a), b = PXCONV(b);
+            MIXED(d, m, x, a, b, pa, pb, 0x8000);
+          }
+          continue;
+        }
+      }
+      d[0] = PXCONV(a);
+      d[1] = PXCONV(b);
+    }
+  }
+}
+
+static void FinalizeLineMerge32x(int sh, int line, struct PicoEState *est)
+{
+  unsigned short *dram = Pico32xMem->dram[Pico32x.vdp_regs[0x0a/2] & P32XV_FS];
+  unsigned short *p32x = dram + dram[line];
+  unsigned int mdbg = Pico.video.reg[7] & 0x3f;
+  u32 buf[320/2];
+  // hw bug: shift flag doesn't work if line addr is xxFF
+  int shift = (Pico32x.vdp_regs[2 / 2] & P32XV_SFT) && ((dram[line]+1) & 0xff);
+
+  PicoDrawUpdateHighPal();
+
+  if ((Pico32x.vdp_regs[0] & P32XV_Mx) == 2) { // Direct Color Mode
+    p32x += shift;
+    if ((uintptr_t)p32x & 3)
+      p32x = memcpy(buf, p32x, 320*2);
+    merge_line_dc(est->DrawLineDest, (u32 *)p32x, (u32 *)(est->HighCol+8), mdbg,
+                  (Pico32x.vdp_regs[0] & P32XV_PRI) ? 0x80008000 : 0);
+  } else { // Packed Pixel Mode
+    if (shift) {
+      unsigned char *p = (unsigned char *)p32x + 1;
+      int i;
+      for (i = 0; i < 320; i++)
+        ((unsigned char *)buf)[MEM_BE2(i)] = *(u8 *)(MEM_BE2((uintptr_t)(p + i)));
+      p32x = (unsigned short *)buf;
+    } else if ((uintptr_t)p32x & 3)
+      p32x = memcpy(buf, p32x, 320);
+    merge_line_pp(est->DrawLineDest, (u32 *)p32x, (u32 *)(est->HighCol+8), mdbg);
+  }
+}
+
+// From now on, let the MD renderer make finished lines with the 32X layer?
+int PicoDraw32xMergeStart(void)
+{
+  int mode = Pico32x.vdp_regs[0] & P32XV_Mx;
+
+  if (Pico32xDrawMode != PDM32X_32X_ONLY || (mode != 1 && mode != 2))
+    return 0;
+  if (PicoScanBegin || PicoScanEnd || PicoScan32xBegin || PicoScan32xEnd)
+    return 0;
+  if (!(Pico.video.reg[12] & 1) || (Pico.est.rendstatus & PDRAW_BGC_DMA)) // H32
+    return 0;
+  if (DrawLineDestBase != DrawLineDestBase32x || ((uintptr_t)DrawLineDestBase & 31) ||
+      DrawLineDestIncrement != 320*2 || DrawLineDestIncrement32x != 320*2)
+    return 0;
+
+  if (Pico32x.dirty_pal)
+    convert_pal555(Pico32x.vdp_regs[0] & P32XV_PRI);
+  PicoDrawMergeStart(FinalizeLineMerge32x);
+  return 1;
+}
+#else
+int PicoDraw32xMergeStart(void) { return 0; }
+#endif
+
 // mostly unused, games tend to keep 32X layer on
 void PicoDraw32xLayerMdOnly(int offs, int lines)
 {
