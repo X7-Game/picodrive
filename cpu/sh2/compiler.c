@@ -536,6 +536,7 @@ static u32  REGPARM(1) (*sh2_drc_read32)(u32 a);
 static u32  REGPARM(1) (*sh2_drc_read8_poll)(u32 a);
 static u32  REGPARM(1) (*sh2_drc_read16_poll)(u32 a);
 static u32  REGPARM(1) (*sh2_drc_read32_poll)(u32 a);
+static void            (*sh2_drc_poll_skip)(void);
 static void REGPARM(2) (*sh2_drc_write8)(u32 a, u32 d);
 static void REGPARM(2) (*sh2_drc_write16)(u32 a, u32 d);
 static void REGPARM(2) (*sh2_drc_write32)(u32 a, u32 d);
@@ -2796,6 +2797,8 @@ static void emit_sync_t_to_sr(void)
   }
 }
 
+static int poll_read_count; // reads with polling check emitted so far
+
 // rd = @(arg0)
 static int emit_memhandler_read(int size)
 {
@@ -2810,13 +2813,14 @@ static int emit_memhandler_read(int size)
 #endif
   rcache_invalidate_tmp();
 
-  if (size & MF_POLLING)
+  if (size & MF_POLLING) {
+    poll_read_count++;
     switch (size & MF_SIZEMASK) {
     case 0:   emith_call(sh2_drc_read8_poll);   break; // 8
     case 1:   emith_call(sh2_drc_read16_poll);  break; // 16
     case 2:   emith_call(sh2_drc_read32_poll);  break; // 32
     }
-  else
+  } else
     switch (size & MF_SIZEMASK) {
     case 0:   emith_call(sh2_drc_read8);        break; // 8
     case 1:   emith_call(sh2_drc_read16);       break; // 16
@@ -2826,6 +2830,30 @@ static int emit_memhandler_read(int size)
   hr = rcache_get_tmp_ret();
   rcache_set_x16(hr, (size & MF_SIZEMASK) < 2, 0);
   return hr;
+}
+
+// Does each turn of a loop do the same if it reads the same? It does if nothing
+// that is used comes from the turn before.
+static int is_loop_repeatable(int first, int last)
+{
+  u32 used = 0, set = 0;
+  int i;
+
+  for (i = first; i <= last; i++) {
+    used |= ops[i].source & ~set;
+    set |= ops[i].dest;
+  }
+  return !(used & set & ~BITMASK3(SHR_PC, SHR_SR, SHR_MEM));
+}
+
+// A turn of a poll loop is over, and the loop goes on. Leave out the turns that
+// would only read the same again, see p32x_sh2_poll_skip()
+static void emit_poll_skip(int cycles)
+{
+  int tmp = rcache_get_tmp_arg(1);
+  emith_move_r_imm(tmp, cycles);
+  rcache_free_tmp(tmp);
+  emith_call(sh2_drc_poll_skip);
 }
 
 // @(arg0) = arg1
@@ -3272,6 +3300,7 @@ static void emit_branch_linkage_code(SH2 *sh2, struct block_desc *block, int tca
 }
 
 #define FLUSH_CYCLES(sr) \
+  drcf.loop_cycles += cycles; \
   if (cycles > 0) \
     emith_sub_r_imm(sr, cycles << 12); \
   else if (cycles < 0) /* may happen after a branch not taken */ \
@@ -3303,6 +3332,9 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
     u32 pending_branch_direct:1;
     u32 pending_branch_indirect:1;
     u32 Tflag:2, Mflag:2;
+    int loop_start;   // for poll loops: first insn
+    int loop_cycles;  // cycles of a turn up to now
+    int loop_reads;   // poll_read_count at the start
   } drcf = { 0, };
 
 #if LOOP_OPTIMIZER
@@ -3551,6 +3583,9 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
       drcf.loop_type = op_flags[i] & OF_LOOP;
       drcf.delay_reg = -1;
       drcf.polling = (drcf.loop_type == OF_POLL_LOOP ? MF_POLLING : 0);
+      drcf.loop_start = i;
+      drcf.loop_cycles = 0;
+      drcf.loop_reads = poll_read_count;
 #endif
 
       rcache_clean();
@@ -5080,7 +5115,17 @@ end_op:
             pinned_loop_count ++;
           }
 #endif
-          if (cond != -1) {
+          // does another turn of a poll loop begin here?
+          int again = drcf.loop_type == OF_POLL_LOOP &&
+              target_pc == base_pc + 2*drcf.loop_start &&
+              poll_read_count == drcf.loop_reads + 1 &&
+              drcf.loop_cycles <= 20 && is_loop_repeatable(drcf.loop_start, i);
+          if (again && cond != -1) {
+            EMITH_JMP_START(emith_invert_cond(cond));
+            emit_poll_skip(drcf.loop_cycles);
+            emith_jump(target);
+            EMITH_JMP_END(emith_invert_cond(cond));
+          } else if (cond != -1) {
             if (emith_jump_patch_inrange(tcache_ptr, target)) {
               emith_jump_cond(cond, target);
             } else {
@@ -5090,6 +5135,8 @@ end_op:
               EMITH_JMP_END(emith_invert_cond(cond));
             }
           } else {
+            if (again)
+              emit_poll_skip(drcf.loop_cycles);
             emith_jump(target);
             rcache_invalidate();
           }
@@ -5383,8 +5430,16 @@ static void sh2_generate_utils(void)
   emith_abijump_reg(arg2);
   emith_flush();
 
+  // sh2_drc_poll_skip(void), with the cycles of a turn in arg1
+  sh2_drc_poll_skip = (void *)tcache_ptr;
+  emith_move_r_r_ptr(arg0, CONTEXT_REG);
+  emith_abijump(p32x_sh2_poll_skip);
+  emith_flush();
+
   // d = sh2_drc_read8_poll(u32 a)
   sh2_drc_read8_poll = (void *)tcache_ptr;
+  emith_move_r_imm(arg1, 0);
+  emith_ctx_write(arg1, offsetof(SH2, poll_same));
   emith_ctx_read_ptr(arg1, offsetof(SH2, read8_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);
@@ -5403,6 +5458,8 @@ static void sh2_generate_utils(void)
 
   // d = sh2_drc_read16_poll(u32 a)
   sh2_drc_read16_poll = (void *)tcache_ptr;
+  emith_move_r_imm(arg1, 0);
+  emith_ctx_write(arg1, offsetof(SH2, poll_same));
   emith_ctx_read_ptr(arg1, offsetof(SH2, read16_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);
@@ -5420,6 +5477,8 @@ static void sh2_generate_utils(void)
 
   // d = sh2_drc_read32_poll(u32 a)
   sh2_drc_read32_poll = (void *)tcache_ptr;
+  emith_move_r_imm(arg1, 0);
+  emith_ctx_write(arg1, offsetof(SH2, poll_same));
   emith_ctx_read_ptr(arg1, offsetof(SH2, read32_map));
   EMITH_HINT_COND(DCOND_CS);
   emith_sh2_rcall(arg0, arg1, arg2, arg3);

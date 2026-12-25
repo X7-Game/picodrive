@@ -92,6 +92,11 @@ typedef struct SH2_
 	uint8_t		data_array[0x1000]; // cache (can be used as RAM)
 	uint32_t	peri_regs[0x200/4]; // peripheral regs
 
+	// a read by a poll loop tells how many more of them would get the same
+	int		poll_same;
+	int		poll_wait;	// bus wait cycles of such a read
+	int		poll_fake;	// it counts vdp_fbcr_fake up
+
 	// is anything marked in p_drcblk_ram for these 512 bytes of SDRAM?
 	uint8_t		drcblk_any[0x40000 >> SH2_DRCBLK_ANY_SHIFT];
 } SH2;
