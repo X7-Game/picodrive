@@ -2177,6 +2177,15 @@ static void update_variables(bool first_run)
          PicoIn.overclockM68k = atoi(var.value + 1);
    }
 
+   var.value = NULL;
+   var.key = "picodrive_pwm_irq_opt";
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+      if (strcmp(var.value, "enabled") == 0)
+         PicoIn.opt |= POPT_PWM_IRQ_OPT;
+      else
+         PicoIn.opt &= ~POPT_PWM_IRQ_OPT;
+   }
+
 #ifdef DRC_SH2
    var.value = NULL;
    var.key = "picodrive_drc";

@@ -393,6 +393,20 @@ struct retro_core_option_v2_definition option_defs_us[] = {
    },
 #endif
    {
+      "picodrive_pwm_irq_opt",
+      "32X Sound Interrupt Optimization",
+      NULL,
+      "Lets 32X games prepare up to 3 sound samples per interrupt instead of 1. Improves performance in games that play much of their sound with the 32X, but may break it.",
+      NULL,
+      "performance",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
       "picodrive_frameskip",
       "Frameskip",
       NULL,
