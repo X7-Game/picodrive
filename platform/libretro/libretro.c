@@ -677,6 +677,13 @@ void lprintf(const char *fmt, ...)
 bool libretro_supports_bitmasks = false;
 
 #define EXTENSIONS "bin|gen|smd|md|32x|cue|iso|chd|m3u|sms|gg|sg|sc|68k|sgd|pco|vgm|vgz"
+/* The ones the frontend may read into memory and hand over as data: the
+ * cartridge ROMs, but no CD image (cue, iso, chd, m3u, and bin, which is a
+ * disc too). Those the core opens from their path: an ISO or CHD is
+ * hundreds of MB, a small console cannot hold one in RAM. With no
+ * override for them need_fullpath of retro_get_system_info() (true)
+ * applies; a cartridge bin is read from its path as well. */
+#define EXTENSIONS_ROM "gen|smd|md|32x|sms|gg|sg|sc|68k|sgd|pco|vgm|vgz"
 
 void retro_set_environment(retro_environment_t cb)
 {
@@ -687,7 +694,7 @@ void retro_set_environment(retro_environment_t cb)
 
    static const struct retro_system_content_info_override content_overrides[] = {
       {
-         EXTENSIONS,
+         EXTENSIONS_ROM,
 #if defined(LOW_MEMORY)
          true,                         /* need_fullpath */
 #else
