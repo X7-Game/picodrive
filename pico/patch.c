@@ -29,7 +29,7 @@ struct patch
 {
    unsigned int addr;
    unsigned short data;
-   unsigned char comp;
+   short comp; /* the byte a Game Genie code expects there, -1 any */
 };
 
 struct patch_inst *PicoPatches = NULL;
@@ -127,22 +127,25 @@ static void hex_decode_md(const char *code, struct patch *result)
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->addr = (result->addr << 4) | ((x - hex_chars) >> 1);
   }
-  /* 4 digits for data */
-  for(i = 7; i < 11; ++i)
+  /* 4 digits for a word, 2 for the byte at this very address */
+  for(i = 7; i < 11 && code[i]; ++i)
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      if (i==8) break;
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->data = (result->data << 4) | ((x - hex_chars) >> 1);
   }
+  /* 00yy in RAM is a byte too, the low one of the word there: the other one
+   * is mostly something else's, and must not become 0. */
+  if (i == 11 && result->addr >= 0xE00000 && !(result->data & 0xFF00))
+    result->addr |= 1;
 }
 
 void genie_decode_ms(const char *code, struct patch *result)
@@ -154,7 +157,7 @@ void genie_decode_ms(const char *code, struct patch *result)
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->data = (result->data << 4) | ((x - hex_chars) >> 1);
@@ -166,7 +169,7 @@ void genie_decode_ms(const char *code, struct patch *result)
     if (i==3) continue;
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->addr = (result->addr << 4) | ((x - hex_chars) >> 1);
@@ -176,12 +179,13 @@ void genie_decode_ms(const char *code, struct patch *result)
   /* Optional: 3 digits for comp */
   if (code[7]=='-')
   {
+    result->comp = 0;
     for(i=8;i<11;++i)
     {
       if (i==9) continue; /* 2nd character is ignored */
       if(!(x = strchr(hex_chars, code[i])))
       {
-         result->addr = result->data = -1;
+         result->data = result->addr = -1;
          return;
       }
       result->comp = (result->comp << 4) | ((x - hex_chars) >> 1);
@@ -202,7 +206,7 @@ void ar_decode_ms(const char *code, struct patch *result){
     if (i==4) continue;
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->addr = (result->addr << 4) | ((x - hex_chars) >> 1);
@@ -212,7 +216,7 @@ void ar_decode_ms(const char *code, struct patch *result){
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->data = (result->data << 4) | ((x - hex_chars) >> 1);
@@ -227,7 +231,7 @@ void fusion_ram_decode(const char *code, struct patch *result){
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->addr = (result->addr << 4) | ((x - hex_chars) >> 1);
@@ -238,7 +242,7 @@ void fusion_ram_decode(const char *code, struct patch *result){
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->data = (result->data << 4) | ((x - hex_chars) >> 1);
@@ -249,11 +253,12 @@ void fusion_rom_decode(const char *code, struct patch *result){
   char *x;
   int i;
   /* 2 digits for comp */
+  result->comp = 0;
   for(i=0;i<2;++i)
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->comp = (result->comp << 4) | ((x - hex_chars) >> 1);
@@ -263,7 +268,7 @@ void fusion_rom_decode(const char *code, struct patch *result){
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->addr = (result->addr << 4) | ((x - hex_chars) >> 1);
@@ -273,11 +278,13 @@ void fusion_rom_decode(const char *code, struct patch *result){
   {
     if(!(x = strchr(hex_chars, code[i])))
     {
-      result->addr = result->data = -1;
+      result->data = result->addr = -1;
       return;
     }
     result->data = (result->data << 4) | ((x - hex_chars) >> 1);
   }
+  if (result->comp == 0) /* not given */
+    result->comp = -1;
 }
 
 /* THIS is the function you call from the MegaDrive or whatever. This figures
@@ -288,7 +295,8 @@ void decode(const char* code, struct patch* result)
   int len = strlen(code);
 
   /* Initialize the result */
-  result->addr = result->data = result->comp = 0;
+  result->addr = result->data = 0;
+  result->comp = -1;
 
   if(!(PicoIn.AHW & PAHW_SMS))
   {
@@ -315,7 +323,7 @@ void decode(const char* code, struct patch* result)
     //If Master System
 
     //Genie
-    if(len >= 7 && code[3] == '-')
+    if(len >= 7 && code[3] == '-' && (code[7] != '-' || len >= 11))
     {
       genie_decode_ms(code, result);
     }
@@ -344,7 +352,7 @@ void decode(const char* code, struct patch* result)
     }
 
     //Convert RAM address space to Genesis location.
-    if (result->addr>=0xC000)
+    if (result->addr>=0xC000 && result->addr!=(unsigned int)-1)
       result->addr= 0xFF0000 | (0x1FFF & result->addr);
   }
 
@@ -353,6 +361,90 @@ void decode(const char* code, struct patch* result)
   bad_code:
   result->data = result->addr = -1;
   return;
+}
+
+/* The value at a patch's place in the ROM */
+static unsigned short patch_get(const struct patch_inst *p)
+{
+   if (p->addr >= Pico.romsize)
+      return 0;
+   return PicoIn.AHW & PAHW_SMS ? Pico.rom[p->addr] : *(u16 *)(Pico.rom + p->addr);
+}
+
+/* A new value there. In the Mega Drive's RAM a patch of up to FF is one byte,
+ * a higher one a word; decode() has put the Master System's RAM (C000-FFFF)
+ * to FF0000. */
+static void patch_put(const struct patch_inst *p, unsigned short d)
+{
+   if (PicoIn.AHW & PAHW_SMS)
+   {
+      if (p->addr < Pico.romsize)
+         Pico.rom[p->addr] = d;
+      else if (p->addr >= 0xFF0000)
+         PicoMem.zram[p->addr & 0x1FFF] = d;
+   }
+   else if (p->addr < Pico.romsize)
+      *(u16 *)(Pico.rom + p->addr) = d;
+   else if (p->data & 0xFF00)
+      m68k_write16(p->addr, d);
+   else
+      m68k_write8(p->addr, d);
+}
+
+static int patch_add(const char *code, unsigned int addr, unsigned short data, int active)
+{
+   struct patch_inst *p = realloc(PicoPatches, (PicoPatchCount + 1) * sizeof(*p));
+
+   if (p == NULL)
+      return -1;
+   PicoPatches = p;
+   p += PicoPatchCount++;
+   memset(p, 0, sizeof(*p));
+   strncpy(p->code, code, sizeof(p->code) - 1);
+   p->active = active;
+   p->addr = addr;
+   p->data = data;
+   p->comp = -1; /* seen to by PicoPatchAdd() */
+   p->data_old = patch_get(p);
+   return 0;
+}
+
+/* One code more, once the game is loaded: 0, or -1 when it is none. */
+int PicoPatchAdd(const char *code, int active)
+{
+   struct patch pt;
+   unsigned int a;
+
+   decode(code, &pt);
+   if (pt.addr == (unsigned int)-1)
+      return -1;
+
+   if (!(PicoIn.AHW & PAHW_SMS))
+      return patch_add(code, pt.addr < Pico.romsize ? pt.addr & ~1 : pt.addr, pt.data, active);
+
+   if (pt.addr >= 0xFF0000)
+      return patch_add(code, pt.addr, pt.data, active);
+   if (pt.comp < 0 || (pt.addr < Pico.romsize && Pico.rom[pt.addr] == pt.comp))
+      return pt.addr < Pico.romsize ? patch_add(code, pt.addr, pt.data, active) : 0;
+   /* The byte the code expects is not there: the game has another bank at this
+    * place when it reads it. The Game Genie only sees the Z80's address, so
+    * each bank with that byte gets the patch, as in Gearsystem. */
+   if (pt.addr >= 0x4000)
+      for (a = 0x4000 | (pt.addr & 0x3FFF); a < Pico.romsize; a += 0x4000)
+         if (Pico.rom[a] == pt.comp && patch_add(code, a, pt.data, active) < 0)
+            return -1;
+   return 0;
+}
+
+/* The ROM as it was. The RAM goes on with the value it has: the one from
+ * before the patch is outdated, and 0 for a patch set at the start. */
+void PicoPatchRestore(void)
+{
+   int i;
+
+   for (i = PicoPatchCount - 1; i >= 0; i--)
+      if (PicoPatches[i].active && PicoPatches[i].addr < Pico.romsize)
+         patch_put(&PicoPatches[i], PicoPatches[i].data_old);
 }
 
 void PicoPatchUnload(void)
@@ -394,7 +486,7 @@ int PicoPatchLoad(const char *fname)
          continue;
 
       decode(buff, &pt);
-      if (pt.addr == (unsigned int)-1 || pt.data == (unsigned short)-1)
+      if (pt.addr == (unsigned int)-1)
          continue;
 
       /* code was good, add it */
@@ -421,6 +513,7 @@ int PicoPatchLoad(const char *fname)
       PicoPatches[PicoPatchCount].active = 0;
       PicoPatches[PicoPatchCount].addr = pt.addr;
       PicoPatches[PicoPatchCount].data = pt.data;
+      PicoPatches[PicoPatchCount].comp = pt.comp;
       PicoPatches[PicoPatchCount].data_old = 0;
       PicoPatchCount++;
       // fprintf(stderr, "loaded patch #%i: %06x:%04x \"%s\"\n", PicoPatchCount-1, pt.addr, pt.data,
@@ -435,21 +528,12 @@ int PicoPatchLoad(const char *fname)
 void PicoPatchPrepare(void)
 {
    int i;
-   int addr;
 
    for (i = 0; i < PicoPatchCount; i++)
    {
-      addr=PicoPatches[i].addr;
-      addr &= ~1;
-      if (addr < Pico.romsize)
-         PicoPatches[i].data_old = *(u16 *)(Pico.rom + addr);
-      else
-      {
-         if(!(PicoIn.AHW & PAHW_SMS))
-            PicoPatches[i].data_old = (u16) m68k_read16(addr);
-         else
-            ;// wrong: PicoPatches[i].data_old = (unsigned char) PicoRead8_z80(addr);
-      }
+      if (!(PicoIn.AHW & PAHW_SMS) && PicoPatches[i].addr < Pico.romsize)
+         PicoPatches[i].addr &= ~1;
+      PicoPatches[i].data_old = patch_get(&PicoPatches[i]);
       if (strstr(PicoPatches[i].name, "AUTO"))
          PicoPatches[i].active = 1;
    }
@@ -464,54 +548,18 @@ void PicoPatchApply(void)
    {
       addr = PicoPatches[i].addr;
 
-      if (addr < Pico.romsize)
+      if (PicoPatches[i].active)
       {
-         if (PicoPatches[i].active)
-         {
-            if (!(PicoIn.AHW & PAHW_SMS))
-               *(u16 *)(Pico.rom + addr) = PicoPatches[i].data;
-            else if (!PicoPatches[i].comp || PicoPatches[i].comp == *(char *)(Pico.rom + addr))
-               *(char *)(Pico.rom + addr) = (char) PicoPatches[i].data;
-         }
-         else
-         {
-            // if current addr is not patched by older patch, write back original val
-            for (u = 0; u < i; u++)
-               if (PicoPatches[u].addr == addr) break;
-            if (u == i)
-            {
-               if (!(PicoIn.AHW & PAHW_SMS))
-                  *(u16 *)(Pico.rom + addr) = PicoPatches[i].data_old;
-               else
-                  *(char *)(Pico.rom + addr) = (char) PicoPatches[i].data_old;
-            }
-         }
-      // fprintf(stderr, "patched %i: %06x:%04x\n", PicoPatches[i].active, addr,
-      // *(u16 *)(Pico.rom + addr));
+         if (PicoPatches[i].comp < 0 || addr >= Pico.romsize || PicoPatches[i].comp == Pico.rom[addr])
+            patch_put(&PicoPatches[i], PicoPatches[i].data);
       }
-      else
+      else if (addr < Pico.romsize)
       {
-         if (PicoPatches[i].active)
-         {
-            if (!(PicoIn.AHW & PAHW_SMS))
-              m68k_write16(addr,PicoPatches[i].data);
-            else
-              ;// wrong: PicoWrite8_z80(addr,PicoPatches[i].data);
-         }
-         else
-         {
-            // if current addr is not patched by older patch, write back original val
-            for (u = 0; u < i; u++)
-               if (PicoPatches[u].addr == addr) break;
-            if (u == i)
-            {
-              if (!(PicoIn.AHW & PAHW_SMS))
-                 m68k_write16(PicoPatches[i].addr,PicoPatches[i].data_old);
-              else
-                ;// wrong: PicoWrite8_z80(PicoPatches[i].addr,PicoPatches[i].data_old);
-            }
-         }
+         // if current addr is not patched by older patch, write back original val
+         for (u = 0; u < i; u++)
+            if (PicoPatches[u].addr == addr) break;
+         if (u == i)
+            patch_put(&PicoPatches[i], PicoPatches[i].data_old);
       }
    }
 }
-

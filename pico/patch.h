@@ -13,13 +13,15 @@ struct patch_inst
 	unsigned int addr;
 	unsigned short data;
 	unsigned short data_old;
-	unsigned char comp;
+	short comp;
 };
 
 extern struct patch_inst *PicoPatches;
 extern int PicoPatchCount;
 
 int  PicoPatchLoad(const char *fname);
+int  PicoPatchAdd(const char *code, int active);
+void PicoPatchRestore(void);
 void PicoPatchUnload(void);
 void PicoPatchPrepare(void);
 void PicoPatchApply(void);

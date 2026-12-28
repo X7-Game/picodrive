@@ -984,85 +984,26 @@ bool retro_unserialize(const void *data, size_t size)
    return ret == 0;
 }
 
-typedef struct patch
-{
-	unsigned int addr;
-	unsigned short data;
-	unsigned char comp;
-} patch;
-
-extern void decode(char *buff, patch *dest);
-extern uint32_t m68k_read16(uint32_t a);
-extern void m68k_write16(uint32_t a, uint16_t d);
-
 void retro_cheat_reset(void)
 {
-	int i=0;
-	unsigned int addr;
-
-	for (i = 0; i < PicoPatchCount; i++)
-	{
-		addr = PicoPatches[i].addr;
-		if (addr < Pico.romsize) {
-			if (PicoPatches[i].active)
-				*(unsigned short *)(Pico.rom + addr) = PicoPatches[i].data_old;
-		} else if (!(PicoIn.AHW & PAHW_SMS)) {
-			if (PicoPatches[i].active)
-				m68k_write16(PicoPatches[i].addr,PicoPatches[i].data_old);
-		}
-	}
-
+	PicoPatchRestore();
 	PicoPatchUnload();
 }
 
 void retro_cheat_set(unsigned index, bool enabled, const char *code)
 {
-	patch pt;
-	int array_len = PicoPatchCount;
-	char codeCopy[256];
+	/* libretro-database's longest one for these consoles has 479 characters */
+	char codeCopy[1024];
 	char *buff;
 
-	if (*code == '\0')
-      return;
-	strcpy(codeCopy, code);
-	buff = strtok(codeCopy,"+");
+	if (code == NULL)
+		return;
+	strncpy(codeCopy, code, sizeof(codeCopy) - 1);
+	codeCopy[sizeof(codeCopy) - 1] = 0;
 
-	while (buff != NULL)
-	{
-		decode(buff, &pt);
-		if (pt.addr == (uint32_t) -1 || pt.data == (uint16_t) -1)
-		{
+	for (buff = strtok(codeCopy, "+"); buff != NULL; buff = strtok(NULL, "+"))
+		if (PicoPatchAdd(buff, enabled) < 0)
 			log_cb(RETRO_LOG_ERROR,"CHEATS: Invalid code: %s\n",buff);
-			return;
-		}
-
-		/* code was good, add it */
-		if (array_len < PicoPatchCount + 1)
-		{
-			void *ptr;
-			array_len *= 2;
-			array_len++;
-			ptr = realloc(PicoPatches, array_len * sizeof(PicoPatches[0]));
-			if (ptr == NULL) {
-				log_cb(RETRO_LOG_ERROR,"CHEATS: Failed to allocate memory for: %s\n",buff);
-				return;
-			}
-			PicoPatches = ptr;
-		}
-		strcpy(PicoPatches[PicoPatchCount].code, buff);
-
-		PicoPatches[PicoPatchCount].active = enabled;
-		PicoPatches[PicoPatchCount].addr = pt.addr;
-		PicoPatches[PicoPatchCount].data = pt.data;
-		PicoPatches[PicoPatchCount].comp = pt.comp;
-		if (PicoPatches[PicoPatchCount].addr < Pico.romsize)
-			PicoPatches[PicoPatchCount].data_old = *(uint16_t *)(Pico.rom + PicoPatches[PicoPatchCount].addr);
-		else if (!(PicoIn.AHW & PAHW_SMS))
-			PicoPatches[PicoPatchCount].data_old = (uint16_t) m68k_read16(PicoPatches[PicoPatchCount].addr);
-		PicoPatchCount++;
-
-		buff = strtok(NULL,"+");
-	}
 }
 
 /* multidisk support */
