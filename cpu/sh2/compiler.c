@@ -349,6 +349,7 @@ struct block_desc {
   int size_lit;              // ..of (insns+)literal pool
   u8 *tcache_ptr;            // start address of block in cache
   u16 crc;                   // crc of insns and literals
+  u8 *copy;                  // saved insns and literals, allocated separately
   u16 active;                // actively used or deactivated?
   struct block_list *list;
 #if (DRC_DEBUG & 2)
@@ -1040,6 +1041,12 @@ static u32 dr_check_nolit(u32 start, u32 end, int tcache_id)
   return end;
 }
 
+static void dr_free_copy(struct block_desc *bd)
+{
+  free(bd->copy);
+  bd->copy = NULL;
+}
+
 static void dr_rm_block_entry(struct block_desc *bd, int tcache_id, u32 nolit, int free)
 {
   struct block_link *bl;
@@ -1089,6 +1096,7 @@ static void dr_rm_block_entry(struct block_desc *bd, int tcache_id, u32 nolit, i
 #endif
     // invalidate block
     rm_from_block_lists(bd);
+    dr_free_copy(bd);
     bd->addr = bd->size = bd->addr_lit = bd->size_lit = 0;
     bd->entry_count = 0;
   }
@@ -1142,6 +1150,7 @@ static struct block_desc *dr_add_block(int entries, u32 addr, int size,
   bd->size_lit = size_lit;
   bd->tcache_ptr = tcache_ptr;
   bd->crc = crc;
+  bd->copy = NULL;
   bd->active = 0;
   bd->list = NULL;
   bd->entry_count = 0;
@@ -1234,6 +1243,7 @@ static void dr_free_oldest_block(int tcache_id)
   bf = ring_first(&block_ring[tcache_id]);
   if (bf->addr && bf->entry_count)
     dr_rm_block_entry(bf, tcache_id, 0, 1);
+  dr_free_copy(bf);
   ring_free(&block_ring[tcache_id], 1);
 
   if (block_ring[tcache_id].used) {
@@ -1309,6 +1319,11 @@ static void dr_flush_tcache(int tcid)
     block_ring[tcid].size, entry_ring[tcid].used, entry_ring[tcid].size);
 #endif
 
+  while (block_ring[tcid].used) {
+    struct block_desc *bd = ring_first(&block_ring[tcid]);
+    dr_free_copy(bd);
+    ring_free(&block_ring[tcid], 1);
+  }
   ring_reset(&tcache_ring[tcid]);
   ring_reset(&block_ring[tcid]);
   ring_reset(&entry_ring[tcid]);
@@ -3351,6 +3366,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
   struct block_desc *block;
   struct block_entry *entry;
   struct block_link *bl;
+  struct block_list *bk;
   u16 *dr_pc_base;
   struct op_data *opd;
   int blkid_main = 0;
@@ -3370,6 +3386,24 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
     printf("invalid PC, aborting: %08lx\n", (long)base_pc);
     // FIXME: be less destructive
     exit(1);
+  }
+
+  // code that was here before and is back unchanged: no need to analyze it again
+  for (bk = inactive_blocks[tcache_id][(base_pc >> 1) & (INACTIVE_HASH_SIZE - 1)];
+       bk != NULL; bk = bk->next) {
+    block = bk->block;
+    if (block->addr == base_pc && block->copy && !memcmp(block->copy, dr_pc_base + base_pc/2, block->size) &&
+        (!block->size_lit || (dr_check_nolit(block->addr_lit, block->addr_lit + block->size_lit, tcache_id) == block->addr_lit + block->size_lit &&
+         !memcmp(block->copy + block->size, dr_pc_base + block->addr_lit/2, block->size_lit)))) {
+      dbg(2, "== %csh2 reuse unchanged block %08x-%08x,%08x-%08x -> %p", sh2->is_slave ? 's' : 'm',
+        block->addr, block->addr + block->size, block->addr_lit, block->addr_lit + block->size_lit,
+        block->entryp->tcache_ptr);
+      rm_from_block_lists(block);
+      dr_activate_block(block, tcache_id, sh2->is_slave);
+      emith_update_cache();
+      plat_drc_jit_protect(0);
+      return block->entryp[0].tcache_ptr;
+    }
   }
 
   // initial passes to disassemble and analyze the block
@@ -5328,6 +5362,16 @@ end_op:
   for (i = 0; i < block->entry_count; i++)
     for (bl = block->entryp[i].o_links; bl; bl = bl->o_next)
       memcpy(bl->jdisp, emith_code_rw(bl->blx ? bl->blx : bl->jump), emith_jump_at_size());
+
+  // Keep the original input for reviving this block if the code returns
+  // unchanged. It lives outside the executable cache and is freed with the
+  // block when it is invalidated, recycled or flushed.
+  block->copy = malloc((size_t)block->size + block->size_lit);
+  if (block->copy) {
+    memcpy(block->copy, dr_pc_base + base_pc/2, block->size);
+    if (block->size_lit)
+      memcpy(block->copy + block->size, dr_pc_base + base_literals/2, block->size_lit);
+  }
 
   ring_alloc(&tcache_ring[tcache_id], tcache_ptr - block_entry_ptr);
   host_instructions_updated(block_entry_ptr, tcache_ptr, 1);

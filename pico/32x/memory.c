@@ -1883,25 +1883,33 @@ static void REGPARM(3) sh2_write8_dram(u32 a, u32 d, SH2 *sh2)
 static void REGPARM(3) sh2_write8_sdram(u32 a, u32 d, SH2 *sh2)
 {
   u32 a1 = MEM_BE2(a & 0x3ffff);
-  ((u8 *)sh2->p_sdram)[a1] = d;
 #ifdef DRC_SH2
   if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
     u8 *p = sh2->p_drcblk_ram;
     u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-    if (t)
-      sh2_sdram_checks(a & ~1, ((u16 *)sh2->p_sdram)[a1 / 2], sh2, t);
+    if (t) {
+      if (((u8 *)sh2->p_sdram)[a1] == (u8)d) t &= 0x80; // the code there stays the same
+      ((u8 *)sh2->p_sdram)[a1] = d;
+      if (t)
+        sh2_sdram_checks(a & ~1, ((u16 *)sh2->p_sdram)[a1 / 2], sh2, t);
+      return;
+    }
   }
 #endif
+  ((u8 *)sh2->p_sdram)[a1] = d;
 }
 
 static void REGPARM(3) sh2_write8_da(u32 a, u32 d, SH2 *sh2)
 {
   u32 a1 = MEM_BE2(a & 0xfff);
+#ifdef DRC_SH2
+  int same = ((u8 *)sh2->data_array)[a1] == (u8)d;
+#endif
   sh2->data_array[a1] = d;
 #ifdef DRC_SH2
   u8 *p = sh2->p_drcblk_da;
   u32 t = p[a1 >> SH2_DRCBLK_DA_SHIFT];
-  if (t)
+  if (!same && (t))
     sh2_da_checks(a, t, sh2);
 #endif
 }
@@ -1958,25 +1966,33 @@ static void REGPARM(3) sh2_write16_dram(u32 a, u32 d, SH2 *sh2)
 static void REGPARM(3) sh2_write16_sdram(u32 a, u32 d, SH2 *sh2)
 {
   u32 a1 = a & 0x3fffe;
-  ((u16 *)sh2->p_sdram)[a1 / 2] = d;
 #ifdef DRC_SH2
   if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
     u8 *p = sh2->p_drcblk_ram;
     u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
-    if (t)
-      sh2_sdram_checks(a, d, sh2, t);
+    if (t) {
+      if (((u16 *)sh2->p_sdram)[a1 / 2] == (u16)d) t &= 0x80; // the code there stays the same
+      ((u16 *)sh2->p_sdram)[a1 / 2] = d;
+      if (t)
+        sh2_sdram_checks(a, d, sh2, t);
+      return;
+    }
   }
 #endif
+  ((u16 *)sh2->p_sdram)[a1 / 2] = d;
 }
 
 static void REGPARM(3) sh2_write16_da(u32 a, u32 d, SH2 *sh2)
 {
   u32 a1 = a & 0xffe;
+#ifdef DRC_SH2
+  int same = ((u16 *)sh2->data_array)[a1 / 2] == (u16)d;
+#endif
   ((u16 *)sh2->data_array)[a1 / 2] = d;
 #ifdef DRC_SH2
   u8 *p = sh2->p_drcblk_da;
   u32 t = p[a1 >> SH2_DRCBLK_DA_SHIFT];
-  if (t)
+  if (!same && (t))
     sh2_da_checks(a, t, sh2);
 #endif
 }
@@ -2035,27 +2051,36 @@ static void REGPARM(3) sh2_write32_dram(u32 a, u32 d, SH2 *sh2)
 static void REGPARM(3) sh2_write32_sdram(u32 a, u32 d, SH2 *sh2)
 {
   u32 a1 = a & 0x3fffc;
-  *(u32 *)((char*)sh2->p_sdram + a1) = CPU_BE2(d);
 #ifdef DRC_SH2
   if (sh2->drcblk_any[a1 >> SH2_DRCBLK_ANY_SHIFT]) {
     u8 *p = sh2->p_drcblk_ram;
     u32 t = p[a1 >> SH2_DRCBLK_RAM_SHIFT];
     u32 u = p[(a1+2) >> SH2_DRCBLK_RAM_SHIFT];
-    if (t|(u<<16))
-      sh2_sdram_checks_l(a, d, sh2, t|(u<<16));
+    t |= u << 16;
+    if (t) {
+      if (*(u32 *)((char*)sh2->p_sdram + a1) == CPU_BE2(d)) t &= 0x800080; // the code there stays the same
+      *(u32 *)((char*)sh2->p_sdram + a1) = CPU_BE2(d);
+      if (t)
+        sh2_sdram_checks_l(a, d, sh2, t);
+      return;
+    }
   }
 #endif
+  *(u32 *)((char*)sh2->p_sdram + a1) = CPU_BE2(d);
 }
 
 static void REGPARM(3) sh2_write32_da(u32 a, u32 d, SH2 *sh2)
 {
   u32 a1 = a & 0xffc;
+#ifdef DRC_SH2
+  int same = *((u32 *)sh2->data_array + a1/4) == CPU_BE2(d);
+#endif
   *((u32 *)sh2->data_array + a1/4) = CPU_BE2(d);
 #ifdef DRC_SH2
   u8 *p = sh2->p_drcblk_da;
   u32 t = p[a1 >> SH2_DRCBLK_DA_SHIFT];
   u32 u = p[(a1+2) >> SH2_DRCBLK_DA_SHIFT];
-  if (t|(u<<16))
+  if (!same && (t|(u<<16)))
     sh2_da_checks_l(a, t|(u<<16), sh2);
 #endif
 }
