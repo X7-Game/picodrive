@@ -726,11 +726,24 @@ static void discard_block_list(struct block_list **blist)
   *blist = NULL;
 }
 
+#if defined(SH2_FAST_MAP) && BRANCH_CACHE && !DRC_DEBUG
+// Use different PC bits for targets which collide in the dispatcher.
+static inline unsigned lookup_index(u32 pc)
+{
+  return SH2_BRANCH_CACHE_SIZE + (((pc >> 1) ^ (pc >> 8)) & (SH2_BRANCH_CACHE_SIZE - 1));
+}
+#endif
+
 static void add_to_hashlist(struct block_entry *be, int tcache_id)
 {
   u32 tcmask = HASH_TABLE_SIZE(tcache_id) - 1;
   struct block_entry **head = &HASH_FUNC(hash_tables[tcache_id], be->pc, tcmask);
 
+#if defined(SH2_FAST_MAP) && BRANCH_CACHE && !DRC_DEBUG
+  // Overlapping blocks can put a newer translation of the same PC first.
+  sh2s[0].branch_cache[lookup_index(be->pc)].pc = -1;
+  sh2s[1].branch_cache[lookup_index(be->pc)].pc = -1;
+#endif
   be->prev = NULL;
   if (*head)
     (*head)->prev = be;
@@ -1224,10 +1237,20 @@ static void REGPARM(3) *dr_lookup_block(u32 pc, SH2 *sh2, int *tcache_id)
 {
   struct block_entry *be = NULL;
   void *block = NULL;
+#if defined(SH2_FAST_MAP) && BRANCH_CACHE && !DRC_DEBUG
+  unsigned idx = lookup_index(pc);
+  if (sh2->branch_cache[idx].pc == pc)
+    return sh2->branch_cache[idx].code;
+#endif
 
   be = dr_get_entry(pc, sh2->is_slave, tcache_id);
-  if (be != NULL)
+  if (be != NULL) {
     block = be->tcache_ptr;
+#if defined(SH2_FAST_MAP) && BRANCH_CACHE && !DRC_DEBUG
+    sh2->branch_cache[idx].pc = pc;
+    sh2->branch_cache[idx].code = block;
+#endif
+  }
 
 #if (DRC_DEBUG & 2)
   if (be != NULL)
@@ -1267,7 +1290,9 @@ static inline void dr_reserve_cache(int tcache_id, struct ring_buffer *rb, int c
       dr_free_oldest_block(tcache_id);
     if (rb->first == 0 && rb->used)
       dr_free_oldest_block(tcache_id);
-    ring_wrap(rb);
+    // Removing the last block already reset all rings to the start.
+    if (rb->next)
+      ring_wrap(rb);
   }
   while (rb->first >= rb->next && rb->next + count > rb->first && rb->used)
     dr_free_oldest_block(tcache_id);
@@ -1275,7 +1300,7 @@ static inline void dr_reserve_cache(int tcache_id, struct ring_buffer *rb, int c
 
 static u8 *dr_prepare_cache(int tcache_id, int insn_count, int entry_count)
 {
-  int bf = block_ring[tcache_id].first;
+  int blocks = block_ring[tcache_id].used;
 
   // reserve one block desc
   if (block_ring[tcache_id].used >= block_ring[tcache_id].size)
@@ -1285,7 +1310,8 @@ static u8 *dr_prepare_cache(int tcache_id, int insn_count, int entry_count)
   // reserve cache space
   dr_reserve_cache(tcache_id, &tcache_ring[tcache_id], insn_count*128);
 
-  if (bf != block_ring[tcache_id].first) {
+  // A complete eviction can leave first back at zero.
+  if (blocks != block_ring[tcache_id].used) {
     // deleted some block(s), clear branch cache and return stack
 #if BRANCH_CACHE
     if (tcache_id)
@@ -2870,6 +2896,26 @@ static void emit_poll_skip(int cycles)
   rcache_free_tmp(tmp);
   emith_call(sh2_drc_poll_skip);
 }
+
+#if defined(SH2_FAST_MAP) && LOOP_OPTIMIZER
+// MOV.B/W @(disp,Rm),R0; TST R0,R0; BT/BF out; DT Rn; BF loop.
+// On the path to DT, a direct SDRAM read can't change within this slice.
+static void emit_counted_poll(int rn, int rm, int disp)
+{
+  int addr = rcache_get_reg(rm, RC_GR_READ, NULL);
+  int t = rcache_get_tmp();
+
+  // Load the counter before the guard: DT also uses it on the slow path.
+  rcache_get_reg(rn, RC_GR_RMW, NULL);
+  emith_add_r_r_imm(t, addr, disp);
+  emith_lsr(t, t, SH2_READ_SHIFT);
+  emith_cmp_r_imm(t, 0x06 / 2);
+  EMITH_JMP_START(DCOND_NE);
+  emith_sh2_delay_loop(7, rn); // leave the last DT and branch to set T and PC
+  EMITH_JMP_END(DCOND_NE);
+  rcache_free_tmp(t);
+}
+#endif
 
 // @(arg0) = arg1
 static void emit_memhandler_write(int size)
@@ -4554,6 +4600,16 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
               drcf.polling = drcf.loop_type = 0;
           }
 #endif
+#if defined(SH2_FAST_MAP) && LOOP_OPTIMIZER
+          if (i == drcf.loop_start + 3 && pc < end_pc && !(op_flags[i+1] & OF_BTARGET) &&
+              !(op_flags[i-3] & OF_LOOP) && drcf.loop_cycles == 5 &&
+              (FETCH_OP(pc-8) & 0xfe00) == 0x8400 && FETCH_OP(pc-6) == 0x2008 &&
+              (FETCH_OP(pc-4) & 0xfd00) == 0x8900 && FETCH_OP(pc) == 0x8bfa) {
+            int rm = (FETCH_OP(pc-8) >> 4) & 15;
+            if (rm && GET_Rn() && GET_Rn() != rm)
+              emit_counted_poll(GET_Rn(), rm, ops[i-3].imm);
+          }
+#endif
           tmp = rcache_get_reg(GET_Rn(), RC_GR_RMW, &tmp2);
           emith_clr_t_cond(sr);
           EMITH_HINT_COND(DCOND_EQ);
@@ -5573,7 +5629,7 @@ static void sh2_generate_utils(void)
   emith_ctx_write(arg0, SHR_PC * 4);
 #if BRANCH_CACHE
   // check if PC is in branch target cache
-  emith_and_r_r_imm(arg1, arg0, (ARRAY_SIZE(sh2s->branch_cache)-1)*8);
+  emith_and_r_r_imm(arg1, arg0, (SH2_BRANCH_CACHE_SIZE-1)*8);
   emith_add_r_r_r_lsl_ptr(arg1, CONTEXT_REG, arg1, sizeof(void *) == 8 ? 1 : 0);
   emith_read_r_r_offs(arg2, arg1, offsetof(SH2, branch_cache));
   emith_cmp_r_r(arg2, arg0);
@@ -5602,7 +5658,7 @@ static void sh2_generate_utils(void)
   emith_write_r_r_offs(arg3, arg2, 0);
 #endif
   emith_ctx_read(arg2, SHR_PC * 4);
-  emith_and_r_r_imm(arg1, arg2, (ARRAY_SIZE(sh2s->branch_cache)-1)*8);
+  emith_and_r_r_imm(arg1, arg2, (SH2_BRANCH_CACHE_SIZE-1)*8);
   emith_add_r_r_r_lsl_ptr(arg1, CONTEXT_REG, arg1, sizeof(void *) == 8 ? 1 : 0);
   emith_write_r_r_offs(arg2, arg1, offsetof(SH2, branch_cache));
   emith_write_r_r_offs_ptr(RET_REG, arg1, offsetof(SH2, branch_cache) + sizeof(void *));

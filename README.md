@@ -1,17 +1,55 @@
 picodrive, X7 Game's fork
 =========================
 
-The Sega core of [X7 Game](https://github.com/MarsInsanity/X7Game), a firmware
-for the R36SX handheld (MIPS 74Kc at 900 MHz, one core). It is
-[libretro/picodrive](https://github.com/libretro/picodrive) together with the
-newest changes of the author's repository,
-[irixxxx/picodrive](https://github.com/irixxxx/picodrive) at `ea492cc`, and
-32X games run about 1.5 times as fast on that CPU. Games run the same as
-before, and save states keep their format.
+This fork of [libretro/picodrive](https://github.com/libretro/picodrive) is
+for [X7 Game](https://github.com/MarsInsanity/X7Game) on the R36SX handheld
+(one MIPS 74Kc at 900 MHz). It includes changes from
+[irixxxx/picodrive](https://github.com/irixxxx/picodrive) through `ea492cc`.
+
+In uncapped tests, 32X games ran **1.59 times as fast** on average as with
+the core in X7 Game 0.6.0-rc4. Save states keep their format.
 
 The original's readme is [below](#the-originals-readme).
 
 ## Speed
+
+### R36SX measurements
+
+We ran the same 33 scenes on the handheld with the installed core, this fork
+at `95aeca8a` and the new build. Each run started from a save state with
+scripted input. After 421 warm-up frames we timed 600 frames, drawing every
+picture and generating sound, without sending either to the screen or speaker.
+
+| Uncapped frames per second | X7 Game rc4 | `95aeca8a` | New |
+|---|---:|---:|---:|
+| After Burner Complete | 44.2 | 61.6 | 66.5 |
+| Star Wars Arcade | 43.9 | 61.0 | 64.4 |
+| Kolibri | 54.9 | 88.4 | 85.6 |
+| Virtua Fighter | 56.3 | 79.0 | 81.4 |
+| Cosmic Carnage | 68.6 | 141.9 | 144.7 |
+| Mean of all 33 scenes | 70.6 | 110.6 | 113.0 |
+
+Averaging the speedup of each game gives **+59.4% over rc4** (33 faster)
+and **+2.4% over `95aeca8a`** (28 faster). That's one run per build and
+scene. In two more runs per build against `95aeca8a`, After Burner gained
+8.1% and Star Wars 6.2%, but Kolibri lost 3.9% and Doom 1.5%.
+
+RetroArch also has to scale and display the picture and keep up with the
+sound clock. With automatic frame skipping and sound muted, eight of ten
+tested scenes, including Kolibri, drew all 900 pictures. These two still
+skipped some. The figures are medians of two runs after 420 warm-up frames:
+
+| Pictures drawn out of 900 | X7 Game rc4 | `95aeca8a` | New |
+|---|---:|---:|---:|
+| After Burner Complete | 324 | 647 | 739.5 |
+| Star Wars Arcade | 443 | 686.5 | 757 |
+
+Under QEMU on the PC, all 33 scenes matched `95aeca8a` over 1,320 frames
+each (pictures, sound, final RAM and save state). Both builds also played
+back each other's save states identically. This comparison is against the
+previous fork, not the older rc4 core.
+
+### Earlier measurements with and without PWM IRQ optimization
 
 Frames per second with no frame limit, every frame drawn, and nothing going to
 the screen or the speaker, measured on the R36SX. A script played into each of
@@ -40,10 +78,6 @@ one measurement to the next.
 | Knuckles' Chaotix | 68 | 102 | +50% | 105 | +55% |
 | **Average of all 33 games** | | | **+54%** | | **+56%** |
 
-In RetroArch with sound, seven of the nine slowest games now run at full speed
-and draw over 99% of their pictures. Star Wars Arcade and After Burner Complete
-come to 57 and 58 frames per second there and still need some frame skip.
-
 The same-value-write and block-reuse changes were timed on the console before
 the function order was retuned. In that build they lifted the average over the
 33 console scenes from 108.5 to 110.9 frames per second (+2.0%): Cosmic Carnage
@@ -51,30 +85,19 @@ went from 103 to 144 fps (+40%), Virtua Racing Deluxe from 94 to 102 (+9%), and
 Virtua Fighter from 77 to 81 (+4%). The other changes were within the 4%
 variation of repeated runs on the console.
 
-The newest change retunes the function layout for the reuse checks. It gives
-the same result as the build above in all 14 quick PC scenes. In the cycle
-simulator its average is 0.7% higher: Star Wars Arcade rises from 68.7 to 70.5
-frames per second (+2.6%) and After Burner Complete from 63.8 to 67.7 (+6.0%),
-Virtua Racing Deluxe stays at 96.5, and Virtua Fighter falls 0.9% to 1.3%.
-These are simulated cycles, not console or real-play RetroArch timings. The
-new layout still needs measuring on the console. Function order fits one exact
-build and has to be generated again after code changes.
-
-With the previous function order (`ce4649f5`), seven of the nine slowest games
-drew every picture in RetroArch. The two that already needed frame skipping
-drew fewer in four paired 900-frame runs: Star Wars Arcade's median went from
-667 to 640 drawn pictures, and After Burner Complete's from 641 to 558. The
-retuned layout has not yet been re-timed in those real-play runs.
-
 ## What is different
 
 * **SH2:** the translated code reads and writes memory with short MIPS helpers
   instead of calls to C functions. A translated block whose input bytes have
   not changed is reused without being built again. When an SH2 waits for the
   other one, the turns of its loop that can only read the same again are left
-  out.
+  out. A second cache speeds up lookups of translated blocks that compete
+  for the same slot in the first cache.
+* **68000 and Z80:** short waits in main RAM and jumps to the same instruction
+  can skip whole turns without crossing an interrupt check.
 * **32X picture:** it is joined with the Mega Drive's while that is drawn, four
-  pixels at a time. Fills of the frame buffer work in whole cache lines.
+  pixels at a time, or 16 for solid spans in packed pixel mode. Fills of the
+  frame buffer work in whole cache lines.
 * **Sound:** the FM chip has a loop for each of its eight algorithms, and
   writes that change nothing no longer cut the sound into small pieces. Silent
   PSG channels cost nothing.
@@ -82,7 +105,8 @@ retuned layout has not yet been re-timed in those real-play runs.
   DSP instructions.
 * **Memory:** some tables are a lot smaller, 580 KB in all.
 * **Order:** functions and variables lie in memory in an order that suits the
-  caches of the MIPS 74K (`platform/libretro/order-mips.ld`).
+  caches of the MIPS 74K (`platform/libretro/order-mips.ld`). The best order
+  depends on the exact build, so measure again after code or compiler changes.
 * **Core options:** "Input Device 1" and "2" still work; the author's newest
   version has dropped them. New is **PWM IRQ optimization**
   (`picodrive_pwm_irq_opt`), off by default: 32X games that fill the whole

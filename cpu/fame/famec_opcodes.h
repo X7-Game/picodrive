@@ -1,4 +1,8 @@
 
+#ifdef EMU_F68K
+#include <pico/memory.h>
+#endif
+
 #ifdef PICODRIVE_HACK
 #define NOT_POLLING ctx->not_polling = 1;
 #else
@@ -30688,10 +30692,20 @@ OPCODE(0xB078)
 	u32 src, dst;
 
 	FETCH_SWORD(adr);
+#ifdef EMU_F68K
+	int direct = ctx->read_word == m68k_read16 && (s32)adr < 0 &&
+	             !map_flag_set(m68k_read16_map[0xffffff >> M68K_MEM_SHIFT]);
+#endif
 	PRE_IO
 	READ_WORD_F(adr, src)
 	dst = DREGu16((Opcode >> 9) & 7);
 	res = dst - src;
+#ifdef EMU_F68K
+	// CMP.W (abs.w),Dn; BGT.S -6 polling main RAM. Skip only whole
+	// 12+10 cycle turns: the slice can end on either instruction.
+	if (direct && ctx->io_cycle_counter > 22 && (s16)dst > (s16)src && GET_SWORD == 0x6efa)
+		ctx->io_cycle_counter = (ctx->io_cycle_counter - 1) % 22 + 1;
+#endif
 	flag_V = ((src ^ dst) & (res ^ dst)) >> 8;
 	flag_N = flag_C = res >> 8;
 	flag_NotZ = res & 0xFFFF;

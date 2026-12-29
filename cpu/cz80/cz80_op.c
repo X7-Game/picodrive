@@ -9,6 +9,12 @@
  *****************************************************************************/
 
 #if CZ80_USE_JUMPTABLE
+#ifdef __mips__
+	// Direct branches for the LD A,(nn); CP n; JR Z polling sequence.
+	if (Opcode == 0x3a) goto OP(0x3a);
+	if (Opcode == 0x28) goto OP(0x28);
+	if (Opcode == 0xfe) goto OP(0xfe);
+#endif
 	goto *JumpTable[Opcode];
 #else
 switch (Opcode)
@@ -931,6 +937,14 @@ OP_DJNZ:
 		RET(7)
 
 	OP(0x18):   // JR   n
+#if CZ80_EMULATE_R_EXACTLY
+		// JR to itself: count the extra opcode fetches, then retire one JR normally.
+		if (*(UINT8 *)PC == 0xfe && !CPU->Status && CPU->ICount > 12) {
+			unsigned extra = (CPU->ICount - 1) / 12;
+			zR += extra;
+			USE_CYCLES(extra * 12)
+		}
+#endif
 OP_JR:
 		adr = (INT8)READ_ARG();
 		PC += (INT8)adr;

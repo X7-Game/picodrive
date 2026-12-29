@@ -76,6 +76,13 @@ $(BUILD)/sh2-test: $(OBJS)
 $(BUILD)/sh2-test-drc: $(OBJS_DRC)
 	$(NATIVE_CC) -o $@ $^
 
+# Compile whole blocks, not SH2_DRC_SINGLE_STEP. Target: MIPS32r2 with DSP.
+BLOCK_SRC := sh2_blocks.c core_drc.c core_bus.c $(CORE_DIR)/compiler.c \
+		$(DRC_DIR)/cmn.c $(CORE_DIR)/mame/sh2dasm.c
+$(BUILD)/sh2-blocks: $(BLOCK_SRC) core.h $(CORE_DIR)/sh2.h $(DRC_DIR)/emit_mips.c | $(BUILD)
+	$(NATIVE_CC) $(NATIVE_CFLAGS) $(DRC_CPPFLAGS) -DDRC_SH2 -mdspr2 \
+		-o $@ $(BLOCK_SRC)
+
 run: $(BUILD)/sh2-test
 	./$(BUILD)/sh2-test $(TESTS)
 

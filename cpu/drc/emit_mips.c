@@ -14,7 +14,12 @@
 // for PIC code, on function calls r25(t9) must contain the called address
 #define RET_REG		2 // v0
 #define PARAM_REGS	{ 4, 5, 6, 7 } // a0-a3
+#ifdef SH2_FAST_MAP
+// The DRC entry and exit already save and restore the frame pointer.
+#define	PRESERVED_REGS	{ 30, 16, 17, 18, 19, 20, 21, 22, 23 } // s8,s0-s7
+#else
 #define	PRESERVED_REGS	{ 16, 17, 18, 19, 20, 21, 22, 23 } // s0-s7
+#endif
 #define	TEMPORARY_REGS	{ 2, 3, 8, 9, 10, 11, 12, 13, 14 } // v0-v1,t0-t6
 
 #define CONTEXT_REG	23 // s7
@@ -1702,13 +1707,14 @@ static __inline__ void emith_sh2_fast_read(int size)
 	int offs = offsetof(SH2, fast_map);
 	u32 *l;
 
+	// 16 bytes per map entry. Load the mask first, ahead of the branch.
 	EMIT_RAW(MIPS_LSR_IMM(A3, A0, 21));
-	EMIT_RAW(MIPS_INS_IMM(A3, Z0, 0, 4));
+	EMIT_RAW(MIPS_AND_IMM(A3, A3, 0x7f0));
 	EMIT_RAW(MIPS_ADD_REG(A3, A3, CONTEXT_REG));
+	EMIT_RAW(MIPS_LW(A1, A3, offs + 4 + 4*size));
 	EMIT_RAW(MIPS_LW(A2, A3, offs));
-	EMIT_RAW(MIPS_LW(A3, A3, offs + 4 + 4*size));
-	EMIT_RAW_B(l, MIPS_BLT, A3, RT_BLTZ);
-	EMIT_RAW(MIPS_AND_REG(T7, A0, A3));
+	EMIT_RAW_B(l, MIPS_BLT, A1, RT_BLTZ);
+	EMIT_RAW(MIPS_AND_REG(T7, A0, A1));
 	switch (size) {
 	case 0:
 		EMIT_RAW(MIPS_XOR_IMM(T7, T7, 1));
@@ -1728,7 +1734,7 @@ static __inline__ void emith_sh2_fast_read(int size)
 	}
 	// not memory
 	LABEL_AT(l);
-	EMIT_RAW(MIPS_EXT_IMM(CR, A3, 0, 31));
+	EMIT_RAW(MIPS_EXT_IMM(CR, A1, 0, 31));
 	EMIT_RAW(MIPS_JR(CR));
 	EMIT_RAW(MIPS_MOVE_REG(A1, CONTEXT_REG));
 }

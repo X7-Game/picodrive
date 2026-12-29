@@ -68,10 +68,16 @@ typedef struct SH2_
 #define SH2_NO_POLLING	(1 << 10)	// poll detection control
 	int		no_polling;
 
-	// DRC branch cache. size must be 2^n and <=128
+	// Keep the dispatcher's replacement order when caching hash lookups.
+#define SH2_BRANCH_CACHE_SIZE 128
 	int rts_cache_idx;
 	struct { uint32_t pc; void *code; } rts_cache[16];
-	struct { uint32_t pc; void *code; } branch_cache[128];
+#ifdef SH2_FAST_MAP
+	// Both halves are invalidated together when a block is removed.
+	struct { uint32_t pc; void *code; } branch_cache[2 * SH2_BRANCH_CACHE_SIZE] ALIGNED(32);
+#else
+	struct { uint32_t pc; void *code; } branch_cache[SH2_BRANCH_CACHE_SIZE];
+#endif
 
 	// interpreter stuff
 	int		icount;		// cycles left in current timeslice

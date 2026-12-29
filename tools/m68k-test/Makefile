@@ -91,6 +91,12 @@ $(FAME_DIR)/famec.o: $(FAME_DIR)/famec.c | $(FAME_DIR)
 $(BUILD)/m68k-test-fame: $(FAME_OBJS)
 	$(NATIVE_CC) -o $@ $^ $(NATIVE_LDFLAGS)
 
+# Unlike the single-step vectors, this needs the PicoDrive memory-map checks.
+$(BUILD)/fame-poll: fame_poll.c core_fame.c $(CORE_DIR)/fame/famec.c \
+		$(CORE_DIR)/fame/famec_opcodes.h $(ROOT)/pico/memory.h | $(FAME_DIR)
+	$(NATIVE_CC) $(NATIVE_CFLAGS) $(NATIVE_CPPFLAGS) -I$(CORE_DIR)/fame \
+		-DEMU_F68K -o $@ $(filter %.c,$^) $(NATIVE_LDFLAGS)
+
 # ---------------------------------------------------------------------------
 # Musashi (native)
 # ---------------------------------------------------------------------------
@@ -222,7 +228,8 @@ $(BUILD)/m68k-test-arm9: $(ARM9_OBJS)
 # Convenience targets
 # ---------------------------------------------------------------------------
 
-run-fame: $(BUILD)/m68k-test-fame
+run-fame: $(BUILD)/m68k-test-fame $(BUILD)/fame-poll
+	$(BUILD)/fame-poll
 	$(BUILD)/m68k-test-fame $(TESTS)
 
 run-musashi: $(BUILD)/m68k-test-musashi

@@ -63,7 +63,11 @@ $(CZ80_DIR)/core_cz80.o: core_cz80.c core.h $(CZ80_DIR)/cz80.h | $(CZ80_DIR)
 $(BUILD)/z80-test-cz80: $(CZ80_OBJS)
 	$(NATIVE_CC) -o $@ $^ $(NATIVE_LDFLAGS)
 
-run: $(BUILD)/z80-test-cz80
+$(BUILD)/cz80-idle: cz80_idle.c $(CZ80_DIR)/cz80.o
+	$(NATIVE_CC) $(NATIVE_CFLAGS) -I$(CZ80_DIR) -I$(ROOT) -o $@ $^ $(NATIVE_LDFLAGS)
+
+run: $(BUILD)/z80-test-cz80 $(BUILD)/cz80-idle
+	$(BUILD)/cz80-idle
 	$(BUILD)/z80-test-cz80 $(TESTS)
 
 # DrZ80 is ARM assembly and uses the arm EABI, so it cannot be linked into the

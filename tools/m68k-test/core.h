@@ -25,7 +25,7 @@
  * below, which hide the byte swap.
  */
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-#define MEM_BE2(a) ((a) ^ 1u)
+#define MEM_BE2(a) ((a)^1)
 #else
 #define MEM_BE2(a) (a)
 #endif

@@ -138,6 +138,13 @@ void sh2_do_irq(SH2 *sh2, int level, int vector)
 	(void)vector;
 }
 
+void REGPARM(2) p32x_sh2_poll_skip(SH2 *sh2, int cycles)
+{
+	(void)sh2;
+	(void)cycles;
+	abort(); /* the test bus never signals a repeatable poll */
+}
+
 static u32 mask_for(int size)
 {
 	return size == 1 ? 0xff : size == 2 ? 0xffff : 0xffffffffu;

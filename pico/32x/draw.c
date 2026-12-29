@@ -471,7 +471,7 @@ do_it:
 
 #define PXPRIO2       (PXPRIO * 0x10001u)
 // palette entry for the pixel in bits n..n+7 of v
-#define PAL(pal, v, n) (*(u16 *)((u8 *)(pal) + (((n) ? (v) >> ((n)-(n>0)) : (v) << 1) & 0x1fe)))
+#define PAL(pal, v, n) ((u32)*(u16 *)((u8 *)(pal) + (((n) ? (v) >> ((n)-(n>0)) : (v) << 1) & 0x1fe)))
 // x has 6 bits in each byte: are all of the bytes != 0?
 #define NONZERO4(x)   ((((x) + 0x7f7f7f7f) & 0x80808080) == 0x80808080)
 
@@ -483,9 +483,9 @@ do_it:
 // 32X pixels a, b where they have priority (p), or where the MD background is
 #define MIXED(d, m, x, a, b, pa, pb, p) \
   ((u16 *)d)[0] = (pa & (p)      ) || !(x & 0x000000ff) ? a       : PAL(palmd, m,  0); \
-  ((u16 *)d)[1] = (pa & (p) << 16) || !(x & 0x0000ff00) ? a >> 16 : PAL(palmd, m,  8); \
+  ((u16 *)d)[1] = (pa & (u32)(p) << 16) || !(x & 0x0000ff00) ? a >> 16 : PAL(palmd, m,  8); \
   ((u16 *)d)[2] = (pb & (p)      ) || !(x & 0x00ff0000) ? b       : PAL(palmd, m, 16); \
-  ((u16 *)d)[3] = (pb & (p) << 16) || !(x & 0xff000000) ? b >> 16 : PAL(palmd, m, 24)
+  ((u16 *)d)[3] = (pb & (u32)(p) << 16) || !(x & 0xff000000) ? b >> 16 : PAL(palmd, m, 24)
 
 // packed pixel mode
 static void merge_line_pp(u32 *d, const u32 *p32x, const u32 *pmd, u32 mdbg)
@@ -498,6 +498,36 @@ static void merge_line_pp(u32 *d, const u32 *p32x, const u32 *pmd, u32 mdbg)
   for (i = 320/16; i > 0; i--) {
     PREPARE32(d);
     PRELOAD(p32x + 96/4);
+    // A solid 32X span can cover a whole cache line, or show only MD.
+    {
+      u32 w = p32x[0], v;
+      u32 x0 = (pmd[0] ^ bg4) & 0x3f3f3f3f;
+      u32 x1 = (pmd[1] ^ bg4) & 0x3f3f3f3f;
+      u32 x2 = (pmd[2] ^ bg4) & 0x3f3f3f3f;
+      u32 x3 = (pmd[3] ^ bg4) & 0x3f3f3f3f;
+      v = (w ^ ((w >> 8) | (w << 24))) | (w ^ p32x[1]) | (w ^ p32x[2]) | (w ^ p32x[3]);
+      if (v == 0) {
+        u32 a = PAL(pal, w, 0);
+        if (!(x0 | x1 | x2 | x3) || (a & PXPRIO)) {
+          a |= a << 16;
+          d[0] = d[1] = d[2] = d[3] = d[4] = d[5] = d[6] = d[7] = a;
+          d += 8;
+          p32x += 4;
+          pmd += 4;
+          continue;
+        }
+        // Each byte is 0..63. Subtracting one sets a high bit iff any is zero.
+        if (!(((x0 - 0x01010101) | (x1 - 0x01010101) |
+               (x2 - 0x01010101) | (x3 - 0x01010101)) & 0x80808080)) {
+          for (k = 4; k > 0; k--, d += 2) {
+            u32 m = *pmd++;
+            MD_ONLY(d, m);
+          }
+          p32x += 4;
+          continue;
+        }
+      }
+    }
     for (k = 4; k > 0; k--, d += 2) {
       u32 w = *p32x++, m = *pmd++;
       u32 x = (m ^ bg4) & 0x3f3f3f3f; // 0 for MD background
