@@ -44,18 +44,27 @@ In RetroArch with sound, seven of the nine slowest games now run at full speed
 and draw over 99% of their pictures. Star Wars Arcade and After Burner Complete
 come to 57 and 58 frames per second there and still need some frame skip.
 
-The newest change reuses a translated block when its input bytes have not
-changed. On the same 33 console scenes it lifted the average from 108.5 to
-110.9 frames per second (+2.0%): Cosmic Carnage went from 103 to 144 fps
-(+40%), Virtua Racing Deluxe from 94 to 102 (+9%), and Virtua Fighter from 77
-to 81 (+4%). The other changes were within the 4% variation of repeated runs
-on the console.
+The same-value-write and block-reuse changes were timed on the console before
+the function order was retuned. In that build they lifted the average over the
+33 console scenes from 108.5 to 110.9 frames per second (+2.0%): Cosmic Carnage
+went from 103 to 144 fps (+40%), Virtua Racing Deluxe from 94 to 102 (+9%), and
+Virtua Fighter from 77 to 81 (+4%). The other changes were within the 4%
+variation of repeated runs on the console.
 
-In RetroArch, seven of the nine slowest games still drew every picture. The two
-that already needed frame skipping drew fewer in four paired 900-frame runs:
-Star Wars Arcade went from a median of 667 to 640 drawn pictures, and After
-Burner Complete from 641 to 558. Their instruction cache layout still needs
-tuning.
+The newest change retunes the function layout for the reuse checks. It gives
+the same result as the build above in all 14 quick PC scenes. In the cycle
+simulator its average is 0.7% higher: Star Wars Arcade rises from 68.7 to 70.5
+frames per second (+2.6%) and After Burner Complete from 63.8 to 67.7 (+6.0%),
+Virtua Racing Deluxe stays at 96.5, and Virtua Fighter falls 0.9% to 1.3%.
+These are simulated cycles, not console or real-play RetroArch timings. The
+new layout still needs measuring on the console. Function order fits one exact
+build and has to be generated again after code changes.
+
+With the previous function order (`ce4649f5`), seven of the nine slowest games
+drew every picture in RetroArch. The two that already needed frame skipping
+drew fewer in four paired 900-frame runs: Star Wars Arcade's median went from
+667 to 640 drawn pictures, and After Burner Complete's from 641 to 558. The
+retuned layout has not yet been re-timed in those real-play runs.
 
 ## What is different
 
