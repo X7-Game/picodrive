@@ -44,11 +44,26 @@ In RetroArch with sound, seven of the nine slowest games now run at full speed
 and draw over 99% of their pictures. Star Wars Arcade and After Burner Complete
 come to 57 and 58 frames per second there and still need some frame skip.
 
+The newest change reuses a translated block when its input bytes have not
+changed. On the same 33 console scenes it lifted the average from 108.5 to
+110.9 frames per second (+2.0%): Cosmic Carnage went from 103 to 144 fps
+(+40%), Virtua Racing Deluxe from 94 to 102 (+9%), and Virtua Fighter from 77
+to 81 (+4%). The other changes were within the 4% variation of repeated runs
+on the console.
+
+In RetroArch, seven of the nine slowest games still drew every picture. The two
+that already needed frame skipping drew fewer in four paired 900-frame runs:
+Star Wars Arcade went from a median of 667 to 640 drawn pictures, and After
+Burner Complete from 641 to 558. Their instruction cache layout still needs
+tuning.
+
 ## What is different
 
 * **SH2:** the translated code reads and writes memory with short MIPS helpers
-  instead of calls to C functions. When an SH2 waits for the other one, the
-  turns of its loop that can only read the same again are left out.
+  instead of calls to C functions. A translated block whose input bytes have
+  not changed is reused without being built again. When an SH2 waits for the
+  other one, the turns of its loop that can only read the same again are left
+  out.
 * **32X picture:** it is joined with the Mega Drive's while that is drawn, four
   pixels at a time. Fills of the frame buffer work in whole cache lines.
 * **Sound:** the FM chip has a loop for each of its eight algorithms, and
