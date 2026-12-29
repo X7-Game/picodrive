@@ -34,20 +34,34 @@ and **+2.4% over `95aeca8a`** (28 faster). That's one run per build and
 scene. In two more runs per build against `95aeca8a`, After Burner gained
 8.1% and Star Wars 6.2%, but Kolibri lost 3.9% and Doom 1.5%.
 
-RetroArch also has to scale and display the picture and keep up with the
-sound clock. With automatic frame skipping and sound muted, eight of ten
-tested scenes, including Kolibri, drew all 900 pictures. These two still
-skipped some. The figures are medians of two runs after 420 warm-up frames:
+### RetroArch with sound on
 
-| Pictures drawn out of 900 | X7 Game rc4 | `95aeca8a` | New |
-|---|---:|---:|---:|
-| After Burner Complete | 324 | 647 | 739.5 |
-| Star Wars Arcade | 443 | 686.5 | 757 |
+With the screen and speaker on and automatic frame skipping enabled,
+the new build drew all 900 pictures without an audio underrun recovery
+in **30 of 33 scripted scenes**. The previous fork also managed 30, and
+rc4 managed 16. Golf missed one picture in two of three runs. After
+Burner and Star Wars still skipped frames and had underruns.
 
-Under QEMU on the PC, all 33 scenes matched `95aeca8a` over 1,320 frames
-each (pictures, sound, final RAM and save state). Both builds also played
-back each other's save states identically. This comparison is against the
-previous fork, not the older rc4 core.
+| Pictures drawn out of 900 | X7 Game rc4 | `95aeca8a` | New | Drawn/s (new) |
+|---|---:|---:|---:|---:|
+| After Burner Complete | 332 | 634 | 758 | 50.2 |
+| Star Wars Arcade | 430 | 679 | 747 | 48.4 |
+| Virtua Fighter | 554 | 900 | 900 | 60.0 |
+| Kolibri | 582 | 900 | 900 | 60.0 |
+| Cosmic Carnage | 825 | 900 | 900 | 60.0 |
+| Doom | 900 | 900 | 900 | 60.0 |
+
+After Burner ran at 59.6 emulation steps/s but drew only 50.2 pictures/s.
+The first two rows are medians of three runs per build. See the
+[sound-on results for all 33 games](tools/32x-test/README.md) for
+draw rates, audio recoveries and longer runs.
+
+Under MIPS QEMU, all 33 uncapped scenes matched `95aeca8a` over 1,320
+frames each (pictures, sound, final RAM and save state). With the same
+simulated audio buffer levels, the two builds also skipped the same
+frames in all 33 short gameplay tests and seven longer runs. Both builds
+played back each other's save states identically. These checks compare
+against the previous fork, not the older rc4 core.
 
 ### Earlier measurements with and without PWM IRQ optimization
 
