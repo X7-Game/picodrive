@@ -2707,13 +2707,18 @@ static int emit_get_rbase_and_offs(SH2 *sh2, sh2_reg_e r, int rmode, s32 *offs)
   if (mask < 0x20000) {
     // data array, BIOS, DRAM, can't safely access directly since host addr may
     // change (BIOS,da code may run on either core, DRAM may be switched)
-    hr = rcache_get_tmp();
     a = (a + *offs) & mask;
     if (poffs == offsetof(SH2, p_da)) {
       // access sh2->data_array directly
       a = split_address(a + offsetof(SH2, data_array), omask, offs);
+#ifdef SH2_FAST_MAP
+      if (!a)
+        return CONTEXT_REG;
+#endif
+      hr = rcache_get_tmp();
       emith_add_r_r_ptr_imm(hr, CONTEXT_REG, a);
     } else {
+      hr = rcache_get_tmp();
       a = split_address(a, omask, offs);
       emith_ctx_read_ptr(hr, poffs);
       if (a)
@@ -2839,6 +2844,16 @@ static void emit_sync_t_to_sr(void)
 }
 
 static int poll_read_count; // reads with polling check emitted so far
+
+#ifdef SH2_FAST_MAP
+static NOINLINE int is_da_literal(const SH2 *sh2, const struct op_data *opd)
+{
+  const u32 *map = sh2->fast_map[0xc0/2];
+  return (opd->imm >> SH2_READ_SHIFT) == 0xc0/2 &&
+         map[0] == (uptr)sh2->data_array &&
+         map[1 + opd->size] == sizeof(sh2->data_array) - (1u << opd->size);
+}
+#endif
 
 // rd = @(arg0)
 static int emit_memhandler_read(int size)
@@ -4260,6 +4275,19 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
           u = (s16)FETCH_OP(opd->imm);
         gconst_new(GET_Rn(), u);
       }
+#ifdef SH2_FAST_MAP
+      else if (is_da_literal(sh2, opd)) {
+        // The address is known, but this literal can change between executions.
+        int offs = offsetof(SH2, data_array) + (opd->imm & 0xffe);
+        tmp = rcache_get_reg(GET_Rn(), RC_GR_WRITE, NULL);
+        if (opd->size == 2) {
+          emith_ctx_read(tmp, offs);
+          emit_le_swap(tmp);
+        } else {
+          emith_read16s_r_r_offs(tmp, CONTEXT_REG, offs);
+        }
+      }
+#endif
       else
 #endif
       {

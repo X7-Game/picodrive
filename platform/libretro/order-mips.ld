@@ -170,8 +170,10 @@
   *(.text.dmac_trigger .text.dmac_trigger.lto_priv.*)
   *(.text.p32x_sh2_read16 .text.p32x_sh2_read16.lto_priv.*)
   *(.text.OP_0xD168 .text.OP_0xD168.lto_priv.*)
+  *(.text.is_da_literal .text.is_da_literal.*)
   . = MAX(., __hot + 0x2efe0);
   *(.text.emit_memhandler_read_rr .text.emit_memhandler_read_rr.lto_priv.*)
+  . = MAX(., __hot + 0x2fd00);
   *(.text.emit_branch_linkage_code.*constprop*)
   *(.text.OP_0x4EF0 .text.OP_0x4EF0.lto_priv.*)
   *(.text.PsndClear .text.PsndClear.lto_priv.*)

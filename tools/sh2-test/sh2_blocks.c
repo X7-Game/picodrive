@@ -262,6 +262,47 @@ static void long_access(void)
 	}
 }
 
+/* MOVA keeps these PC-relative loads out of the constant pool. */
+static void live_literals(void)
+{
+	const u16 code[] = {
+		0xc77e, 0x91fc, 0xd27d, /* MOVA $ffc; MOV.W $ffe,R1; MOV.L $ffc,R2 */
+		0x93fb, 0xd47d,         /* MOV.W and MOV.L from the mirror at $1000 */
+		0xaffe, 0x0009          /* BRA .; NOP */
+	};
+	u32 mask;
+
+	for (int pass = 0; pass < 4; pass++) {
+		SH2 *sh2 = &sh2s[pass & 1];
+		int handler = pass == 2;
+		u32 pc = pass < 2 ? 0xc0000e00 : 0xc1000e00;
+		u32 *map = sh2->fast_map[pc >> SH2_READ_SHIFT];
+		u16 *mem = pass == 3 ? (void *)Pico32xMem->sdram : (void *)sh2->data_array;
+
+		memcpy(p32x_sh2_get_mem_ptr(pc, &mask, sh2), code, sizeof(code));
+		map[0] = (uptr)mem;
+		map[2] = handler ? (uptr)port | MAP_FLAG : 0xffe;
+		map[3] = 0xffc;
+		for (unsigned i = 0; i < 4; i++) {
+			mem[0x7fe] = 0x1234 + i + pass;
+			mem[0x7ff] = 0xfffe + i;
+			mem[0] = 0x7ffe + i;
+			mem[1] = 0x4321 - i;
+			sh2->pc = pc;
+			sh2->sr = i;
+			reads = 0;
+			int left = sh2_execute_drc(sh2, 1);
+			assert(left == -4 && sh2->pc == pc + 10 && sh2->sr == i);
+			assert(reads == 2 * handler);
+			assert(sh2->r[0] == pc + 0x1fc);
+			assert(sh2->r[1] == (handler ? 0 : (u32)(s16)mem[0x7ff]));
+			assert(sh2->r[2] == ((u32)mem[0x7fe] << 16 | mem[0x7ff]));
+			assert(sh2->r[3] == (handler ? 0 : (u32)(s16)mem[0]));
+			assert(sh2->r[4] == ((u32)mem[0] << 16 | mem[1]));
+		}
+	}
+}
+
 static void execute(SH2 *sh2, u32 pc, u32 value)
 {
 	sh2->pc = pc;
@@ -356,5 +397,6 @@ int main(int argc, char **argv)
 	row_groups();
 	long_access();
 	overlapping_blocks();
+	live_literals();
 	evict_all();
 }
