@@ -1,6 +1,7 @@
 /* Whole-block tests for the MIPS recompiler. */
 #include <assert.h>
 #include <string.h>
+#include <sys/mman.h>
 #include "core.h"
 #include <pico/pico_int.h>
 #include <pico/memory.h>
@@ -166,6 +167,94 @@ static void data_groups(void)
 	}
 }
 
+/* The two row loops both use ADDC R4,R3. Substituting an equal R8 in
+ * the second copy breaks the pattern without changing the result. */
+static void row_groups(void)
+{
+	const u32 pc = 0x02008000;
+	const u16 bytes[] = { 0x621c, 0x4118, 0x221b, 0x2025, 0x334e, 0x6170, 0x375e, 0x2625 };
+	const u16 swap[] = { 0x6218, 0x334e, 0x010d, 0x305e, 0x2625,
+			     0x6218, 0x2625, 0x334e, 0x010d, 0x305e };
+	struct sh2_state ref, got;
+	u16 *src = msh2.p_sdram, *dst = Pico32xMem->dram[0];
+	u32 mask;
+
+	msh2.p_dram = dst;
+	msh2.fast_map[3][1] = 0x3ffff;
+	for (int i = 0; i < 256; i++)
+		src[i] = (i & 1) ? 0x8001 : (i & 2) ? 0x3400 : 0;
+	for (int dual = 0; dual < 2; dual++) {
+		const u16 *seq = dual ? bytes : swap;
+		int len = dual ? ARRAY_SIZE(bytes) : ARRAY_SIZE(swap);
+		int words = len * (dual ? 4 : 2);
+		u16 *p = p32x_sh2_get_mem_ptr(pc + 256*dual, &mask, &msh2);
+		for (int i = 0; i < words; i += len)
+			memcpy(p + i, seq, len * sizeof(*p));
+		p[words] = 0xaffe;
+		p[words + 1] = 0x0009;
+		memcpy(p + 64, p, (words + 2) * sizeof(*p));
+		p[64 + len + (dual ? 4 : 1)] = 0x338e;
+
+		for (int i = 0; i < 64; i++) {
+			u16 want[16];
+			for (int alt = 0; alt < 2; alt++) {
+				memset(dst, 0xa5, sizeof(want));
+				msh2.sr = i & 3;
+				msh2.r[0] = dual ? 0x24020010 : 0x03000040 + i;
+				msh2.r[1] = (i & 2) ? 0x80000012 : 0x3400;
+				msh2.r[3] = 0xfffffffe;
+				msh2.r[4] = msh2.r[8] = (i & 4) ? ~0u : 1;
+				msh2.r[5] = (i >> 3) - 4;
+				msh2.r[6] = (i & 1) ? 0x2402000e : 0x24020020;
+				msh2.r[7] = 0x06000040 + i;
+				run_group(pc + 256*dual + 128*alt, words, alt ? &ref : &got);
+				if (!alt)
+					memcpy(want, dst, sizeof(want));
+			}
+			assert(!memcmp(&ref, &got, sizeof(got)));
+			assert(!memcmp(want, dst, sizeof(want)));
+		}
+	}
+}
+
+/* Either flagged halfword must send MOV.L to the write handler. */
+static void long_access(void)
+{
+	const u32 pc = 0x02005000;
+	const u16 code[] = { 0x2212, 0x6322, 0xaffe, 0x0009 }; /* store R1, load R3 via R2 */
+	const u32 bases[] = { 0x06000000, 0x26000000, 0xc0000000 };
+	u32 mask;
+
+	memcpy(p32x_sh2_get_mem_ptr(pc, &mask, &msh2), code, sizeof(code));
+	for (unsigned i = 0; i < ARRAY_SIZE(bases); i++) {
+		int da = i == 2;
+		u32 off = da ? 0xffc : 0x3fffc;
+		u8 *flags = da ? msh2.p_drcblk_da : msh2.p_drcblk_ram;
+		u32 *mem = da ? (void *)msh2.data_array : msh2.p_sdram;
+		u32 *map = msh2.fast_map[bases[i] >> SH2_READ_SHIFT];
+		map[0] = (uptr)mem;
+		map[3] = off;
+		for (int j = 0; j < 4; j++) {
+			msh2.drcblk_any[off >> SH2_DRCBLK_ANY_SHIFT] = j != 0;
+			flags[off >> 1] = j == 2;
+			flags[(off >> 1) + 1] = j == 3 ? 0x80 : 0;
+			mem[off >> 2] = CPU_BE2(0x12345678);
+			msh2.r[1] = 0x89abcdef;
+			msh2.r[2] = bases[i] + off + (j & 1);
+			sh2_bus = (struct sh2_bus){ .have_write = 1, .write_size = 4,
+				.write_addr = msh2.r[2], .write_val = msh2.r[1] };
+			msh2.pc = pc;
+			int left = sh2_execute_drc(&msh2, 1);
+			assert(left == -1 && sh2_bus.writes == (j >= 2) && !sh2_bus.reads);
+			assert(!sh2_bus.addr_errors && !sh2_bus.size_errors && !sh2_bus.value_errors);
+			assert(msh2.r[3] == (j >= 2 ? 0x12345678 : 0x89abcdef));
+			assert(mem[off >> 2] == CPU_BE2(msh2.r[3]));
+		}
+		flags[(off >> 1) + 1] = 0;
+		msh2.drcblk_any[off >> SH2_DRCBLK_ANY_SHIFT] = 0;
+	}
+}
+
 static void execute(SH2 *sh2, u32 pc, u32 value)
 {
 	sh2->pc = pc;
@@ -241,8 +330,14 @@ static void evict_all(void)
 	}
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc > 1) {
+		assert(argc == 2 && !strcmp(argv[1], "--direct"));
+		Pico32xMem = mmap((void *)0x06000000, sizeof(*Pico32xMem), PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		assert((uptr)Pico32xMem == 0x06000000);
+	}
 	sh2_core_init();
 	msh2.p_sdram = Pico32xMem->sdram;
 	msh2.fast_map[3][0] = (uptr)msh2.p_sdram;
@@ -251,6 +346,8 @@ int main(void)
 	counted_poll();
 	arithmetic();
 	data_groups();
+	row_groups();
+	long_access();
 	overlapping_blocks();
 	evict_all();
 }

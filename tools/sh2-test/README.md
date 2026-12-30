@@ -61,6 +61,14 @@ them: compile it with the target's compiler and run it under qemu-user.
     QEMU_LD_PREFIX=$SYSROOT \
       qemu-mipsel ./build/mipsel/sh2-test-drc tests/sh4/v1
 
+The MIPS32r2 whole-block tests need DSP instructions but no vector files.
+Run both ways to check the general memory map and the direct SDRAM path.
+`--direct` requires address `0x06000000` to be free in the guest.
+
+    make build/sh2-blocks NATIVE_CC=mipsel-linux-gnu-gcc
+    qemu-mipsel -cpu 74Kf -L "$SYSROOT" ./build/sh2-blocks
+    qemu-mipsel -cpu 74Kf -L "$SYSROOT" ./build/sh2-blocks --direct
+
 Not every host has an i686 cross compiler, so 32 bit x86 uses the x86_64 one
 with -m32. The link rules take no flags of their own, so -m32 and the i686
 libgcc have to go into NATIVE_CC. SYSROOT and GCC32 point at the i686 sysroot

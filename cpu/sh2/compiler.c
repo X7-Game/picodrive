@@ -3171,7 +3171,7 @@ static int sh2_dot4(SH2 *sh2, unsigned op)
   return 1;
 }
 
-static int sh2_scaled_words(SH2 *sh2, unsigned op)
+static inline int do_scaled_words(SH2 *sh2, unsigned op, int swap)
 {
   unsigned rn = GET_Rn(), rm = GET_Rm(), n = op >> 24;
   unsigned rt = (op >> 12) & 15, rk = (op >> 16) & 15, rd = (op >> 20) & 15;
@@ -3179,7 +3179,7 @@ static int sh2_scaled_words(SH2 *sh2, unsigned op)
   u32 dh = sh2->r[rk], dl = sh2->r[rm];
   const u16 *src = sh2->p_sdram;
   u16 *dst = sh2->p_dram;
-  s32 word = 0;
+  u32 word = sh2->r[rt], last = 0;
 
   // At most 8 steps of -4..+4 words: R0+R0 stays in the SDRAM mirrors.
   // All predecrement stores must land in the frame buffer's overwrite image.
@@ -3190,12 +3190,13 @@ static int sh2_scaled_words(SH2 *sh2, unsigned op)
   // dl+T cannot wrap, and adding a negative dh to this range always sets T.
   u32 add = dl + (sh2->sr & T), t = dh >> 31;
   for (unsigned i = 0; i < n; i++) {
+    last = word;
     word = (s16)src[hi & 0x1ffff];
     lo += add;
     hi += dh + (lo < add);
     add = dl + t;
     dst--;
-    u32 v = word;
+    u32 v = swap ? __builtin_bswap16(last) : word;
     __asm__("cmpu.eq.qb %0, $0\n\tpick.qb %0, %1, %0" : "+r"(v) : "r"((u32)*dst));
     *dst = v;
   }
@@ -3203,13 +3204,70 @@ static int sh2_scaled_words(SH2 *sh2, unsigned op)
   sh2->r[rn] = lo;
   sh2->r[rd] = addr - 2*n;
   sh2->r[rt] = word;
-  // The ordinary MOV.Ws flush cycles *before* each access. Only the last
-  // store's cycle is still pending in the code shared by both paths.
-  sh2->sr = ((sh2->sr & ~T) | t) - ((4*n - 1) << 12);
+  if (swap)
+    sh2->r[op & 15] = (last & 0xffff0000) | __builtin_bswap16(last);
+  // MOV.W flushes cycles before each access. The swapped pair ends with
+  // a read and ADDC still pending, the plain loop with just a store.
+  sh2->sr = ((sh2->sr & ~T) | t) - ((swap ? 5*n - 2 : 4*n - 1) << 12);
   return 1;
 }
 
-static int match_data_group(const u16 *p, int len, const u8 *flags, u32 *arg)
+static int sh2_scaled_words(SH2 *sh2, unsigned op)
+{
+  return do_scaled_words(sh2, op, 0);
+}
+
+static int sh2_swap_words(SH2 *sh2, unsigned op)
+{
+  return do_scaled_words(sh2, op, 1);
+}
+
+static int sh2_double_bytes(SH2 *sh2, unsigned op)
+{
+  unsigned rn = GET_Rn(), rm = GET_Rm(), rx = op & 15, n = (op >> 24) & 15;
+  unsigned rt = (op >> 12) & 15, rk = (op >> 16) & 15, rd = (op >> 20) & 15;
+  unsigned rh = op >> 28;
+  u32 a = sh2->r[0], b = sh2->r[rd], hi = sh2->r[rh], lo = sh2->r[rn];
+  u32 dh = sh2->r[rk], dl = sh2->r[rm], sample = sh2->r[rt], v = 0;
+
+  // As in the word loop, at most eight steps, here in bytes.
+  if (a < 0x24020000 + 2*n || a > 0x24040000 ||
+      b < 0x24020000 + 2*n || b > 0x24040000 ||
+      hi - 0x06000020 >= 0x1ffffc0 || dh + 4 >= 8 || dl == ~0u)
+    return 0;
+  const s8 *src = sh2->p_sdram;
+  u16 *left = (u16 *)sh2->p_dram + ((a - 0x24020000) >> 1);
+  u16 *right = (u16 *)sh2->p_dram + ((b - 0x24020000) >> 1);
+  u32 add = dl + (sh2->sr & T), t = dh >> 31;
+  for (unsigned i = 0; i < n; i++) {
+    v = (sample << 8) | (u8)sample;
+    sample = src[MEM_BE2(hi & 0x3ffff)];
+    lo += add;
+    hi += dh + (lo < add);
+    add = dl + t;
+    --left;
+    --right;
+    // Repeated bytes are either both transparent or both opaque.
+    if ((u8)v) {
+      *left = v;
+      *right = v;
+    }
+  }
+  sh2->r[0] = a - 2*n;
+  sh2->r[rd] = b - 2*n;
+  sh2->r[rh] = hi;
+  sh2->r[rn] = lo;
+  sh2->r[rx] = v;
+  sh2->r[rt] = sample;
+  // Only the final store is still pending on the scalar path.
+  sh2->sr = ((sh2->sr & ~T) | t) - ((8*n - 1) << 12);
+  return 1;
+}
+
+typedef int sh2_group_fn(SH2 *, unsigned);
+
+static int match_data_group(const u16 *p, int len, const u8 *flags,
+                            u32 *arg, sh2_group_fn **helper)
 {
   unsigned op = *p;
   int n;
@@ -3223,7 +3281,46 @@ static int match_data_group(const u16 *p, int len, const u8 *flags, u32 *arg)
         p[2] != p[4] || p[2] != p[6])
       return 0;
     n = 8;
+    *helper = sh2_dot4;
     *arg = p[1];
+  } else if ((op & 0xf00f) == 0x600c) {
+    // EXTU.B Rt,Rx; SHLL8 Rt; OR Rt,Rx; MOV.W Rx,@-R0; ADDC Rm,Rn;
+    // MOV.B @Rh,Rt; ADDC Rk,Rh; MOV.W Rx,@-Rd
+    unsigned rt = GET_Rm(), rx = GET_Rn();
+    if (len < 24 || p[1] != (0x4018 | (rt << 8)) || p[2] != (0x200b | (op & 0xff0)) ||
+        p[3] != (0x2005 | (rx << 4)) || (p[4] & 0xf00f) != 0x300e ||
+        (p[5] & 0xff0f) != (0x6000 | (rt << 8)) ||
+        (p[7] & 0xf0ff) != (0x2005 | (rx << 4)))
+      return 0;
+    unsigned rn = (p[4] >> 8) & 15, rm = (p[4] >> 4) & 15, rh = (p[5] >> 4) & 15;
+    unsigned rk = (p[6] >> 4) & 15, rd = (p[7] >> 8) & 15;
+    if ((p[6] & 0xff0f) != (0x300e | (rh << 8)) ||
+        count_bits(BITMASK6(0, rn, rm, rt, rk, rd) | BITMASK2(rx, rh)) != 8)
+      return 0;
+    for (n = 8; n+8 <= len && n < 64 && !memcmp(p, p+n, 8*sizeof(*p)); n += 8)
+      ;
+    if (n < 24)
+      return 0;
+    *helper = sh2_double_bytes;
+    *arg = (p[4] & 0xff0) | rx | (rt << 12) | (rk << 16) | (rd << 20) |
+           ((n/8) << 24) | (rh << 28);
+  } else if ((op & 0xf00f) == 0x6008) {
+    // Two scaled steps, both storing the byte-swapped previous word.
+    unsigned rt = GET_Rm(), rx = GET_Rn();
+    if (len < 20 || (p[1] & 0xf00f) != 0x300e || p[2] != (0x000d | (rt << 8)) ||
+        (p[3] & 0xff0f) != 0x300e || (p[4] & 0xf0ff) != (0x2005 | (rx << 4)) ||
+        op != p[5] || p[4] != p[6] || p[1] != p[7] || p[2] != p[8] || p[3] != p[9])
+      return 0;
+    unsigned rn = (p[1] >> 8) & 15, rm = (p[1] >> 4) & 15;
+    unsigned rk = (p[3] >> 4) & 15, rd = (p[4] >> 8) & 15;
+    if (count_bits(BITMASK6(0, rn, rm, rt, rk, rd) | BITMASK1(rx)) != 7)
+      return 0;
+    for (n = 10; n+10 <= len && n < 40 && !memcmp(p, p+n, 10*sizeof(*p)); n += 10)
+      ;
+    if (n < 20)
+      return 0;
+    *helper = sh2_swap_words;
+    *arg = (p[1] & 0xff0) | rx | (rt << 12) | (rk << 16) | (rd << 20) | ((n/5) << 24);
   } else {
     // ADDC Rm,Rn; MOV.W @(R0,R0),Rt; ADDC Rk,R0; MOV.W Rt,@-Rd
     if (len < 12 || (p[1] & 0xf0ff) != 0x000d ||
@@ -3236,6 +3333,7 @@ static int match_data_group(const u16 *p, int len, const u8 *flags, u32 *arg)
       ;
     if (n < 12)
       return 0;
+    *helper = sh2_scaled_words;
     *arg = (op & 0xff0) | (rt << 12) | (rk << 16) | (rd << 20) | ((n/4) << 24);
   }
   for (int i = 1; i < n; i++)
@@ -3991,9 +4089,11 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
 
 #ifdef SH2_FAST_GROUPS
     if (i > group_end && !(op_flags[i] & OF_DELAY_OP) && !drcf.pinning &&
-        !drcf.polling && !drcf.test_irq && (op == 0x0028 || (op & 0xf00f) == 0x300e)) {
+        !drcf.polling && !drcf.test_irq && (op == 0x0028 || (op & 0xf00f) == 0x300e ||
+        (op & 0xf00f) == 0x600c || (op & 0xf00f) == 0x6008)) {
+      sh2_group_fn *helper;
       u32 arg;
-      int n = match_data_group(&FETCH_OP(pc - 2), 1 + (end_pc - pc)/2, op_flags+i, &arg);
+      int n = match_data_group(&FETCH_OP(pc - 2), 1 + (end_pc - pc)/2, op_flags+i, &arg, &helper);
       if (n) {
         rcache_set_usage_discard(0);
         // MAC.L doesn't flush cycles, so its entire cost remains common.
@@ -4006,7 +4106,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         emit_do_static_regs(1, 0);
         emith_pass_arg_r(4, CONTEXT_REG);
         emith_move_r_imm(5, arg);
-        emith_abicall((op == 0x0028 ? sh2_dot4 : sh2_scaled_words));
+        emith_abicall(helper);
         emit_do_static_regs(0, 0);
         emith_flush();
         EMIT_RAW_B(group_jump, MIPS_BNE, RET_REG, Z0);

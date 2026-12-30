@@ -1685,6 +1685,7 @@ static NOINLINE void host_instructions_updated(void *base, void *end, int force)
 	MIPS_OP3_REG(012, op, rd, rs, rt)
 #define MIPS_LWX(rd, rs, rt)	MIPS_LX(0, rd, rs, rt)
 #define MIPS_LHX(rd, rs, rt)	MIPS_LX(4, rd, rs, rt)
+#define MIPS_LBUX(rd, rs, rt)	MIPS_LX(6, rd, rs, rt)
 #define MIPS_CMPU_EQ_QB(rs, rt)		/* ccond = (rs == rt), 4 bytes */ \
 	MIPS_OP3_REG(021, 0, _, rs, rt)
 #define MIPS_PICK_QB(rd, rs, rt)	/* rd = ccond ? rs : rt, 4 bytes */ \
@@ -1707,6 +1708,27 @@ static __inline__ void emith_sh2_fast_read(int size)
 	int offs = offsetof(SH2, fast_map);
 	u32 *l;
 
+	// If the mapping succeeded at the requested base, an aligned SDRAM
+	// address can be used as-is. Rotate the alignment bits into the tag.
+	if (size == 2 && (uptr)Pico32xMem->sdram == 0x06000000) {
+		u32 *da, *other;
+		EMIT_RAW(MIPS_ROR_IMM(T7, A0, 2));
+		EMIT_RAW(MIPS_OR_IMM(A1, Z0, 0x06000000 >> 18));
+		EMIT_RAW(MIPS_LSR_IMM(A3, T7, 16));
+		EMIT_RAW_B(da, MIPS_BNE, A3, A1);
+		EMIT_RAW(MIPS_XOR_IMM(T7, A3, 0xc0000000 >> 18));
+		EMIT_RAW(MIPS_LW(V0, A0, 0));
+		EMIT_RAW(MIPS_JR(LR));
+		EMIT_RAW(MIPS_ROR_IMM(V0, V0, 16));
+		LABEL_AT(da);
+		EMIT_RAW_B(other, MIPS_BNE, T7, Z0);
+		EMIT_RAW(MIPS_AND_IMM(T7, A0, 0xffc));
+		EMIT_RAW(MIPS_ADD_IMM(A2, CONTEXT_REG, offsetof(SH2, data_array)));
+		EMIT_RAW(MIPS_LWX(V0, A2, T7));
+		EMIT_RAW(MIPS_JR(LR));
+		EMIT_RAW(MIPS_ROR_IMM(V0, V0, 16));
+		LABEL_AT(other);
+	}
 	// 16 bytes per map entry. Load the mask first, ahead of the branch.
 	EMIT_RAW(MIPS_LSR_IMM(A3, A0, 21));
 	EMIT_RAW(MIPS_AND_IMM(A3, A3, 0x7f0));
@@ -1747,7 +1769,7 @@ static __inline__ void emith_sh2_fast_write(int size)
 		offsetof(SH2, write16_tab), offsetof(SH2, write32_tab) };
 	const u32 op = (size == 0 ? OP_SB : size == 1 ? OP_SH : OP_SW);
 	const int d = (size == 2 ? T4 : A1);	// data in host order
-	u32 *l_dram, *l_da, *l_other, *l_any, *l_code, *l_code_da, *l_over = NULL;
+	u32 *l_not_ram, *l_fb, *l_other, *l_store, *l_code, *l_code_da, *l_over = NULL;
 
 // rt = offset of address A0 in a piece of memory of 2^bits
 #define EMIT_OFFSET(rt, bits) do { \
@@ -1758,39 +1780,52 @@ static __inline__ void emith_sh2_fast_write(int size)
 #define EMIT_DATA() \
 	if (size == 2)	EMIT_RAW(MIPS_ROR_IMM(T4, A1, 16))
 
+	// Start the coarse code check before aligning the SDRAM offset.
 	EMIT_RAW(MIPS_LSR_IMM(A3, A0, 25));
+	EMIT_RAW(MIPS_EXT_IMM(T2, A0, SH2_DRCBLK_ANY_SHIFT, 18 - SH2_DRCBLK_ANY_SHIFT));
 	EMIT_RAW(MIPS_AND_IMM(A2, A3, 0x6f)); // cached or not
-	EMIT_RAW(MIPS_XOR_IMM(T0, A2, 0x06/2));
-	EMIT_RAW_B(l_dram, MIPS_BNE, T0, Z0);
-	EMIT_RAW(MIPS_XOR_IMM(T0, A2, 0x04/2));
+	EMIT_RAW(MIPS_OR_IMM(T0, Z0, 0x06/2));
+	EMIT_RAW_B(l_not_ram, MIPS_BNE, A2, T0);
+	EMIT_RAW(MIPS_ADD_REG(T2, T2, CONTEXT_REG));
 
 	// SDRAM
-	EMIT_OFFSET(T1, 18);
-	EMIT_RAW(MIPS_LSR_IMM(T2, T1, SH2_DRCBLK_ANY_SHIFT));
-	EMIT_RAW(MIPS_ADD_REG(T2, T2, CONTEXT_REG));
 	EMIT_RAW(MIPS_LBU(T2, T2, offsetof(SH2, drcblk_any)));
 	EMIT_RAW(MIPS_LW(T3, CONTEXT_REG, offsetof(SH2, p_sdram)));
+	EMIT_OFFSET(T1, 18);
 	EMIT_DATA();
-	EMIT_RAW_B(l_any, MIPS_BNE, T2, Z0);
+	EMIT_RAW_B(l_store, MIPS_BEQ, T2, Z0);
 	EMIT_RAW(MIPS_ADD_REG(T3, T3, T1));
-	EMIT_RAW(MIPS_JR(LR));
-	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
-
-	// there's something nearby, but is it right here?
-	LABEL_AT(l_any);
 	EMIT_RAW(MIPS_LW(T2, CONTEXT_REG, offsetof(SH2, p_drcblk_ram)));
 	EMIT_RAW(MIPS_LSR_IMM(T1, T1, SH2_DRCBLK_RAM_SHIFT));
-	EMIT_RAW(MIPS_ADD_REG(T2, T2, T1));
-	EMIT_RAW(MIPS_OP_IMM(size == 2 ? OP_LHU : OP_LBU, T2, T2, 0));
+	EMIT_RAW(size == 2 ? MIPS_LHX(T2, T2, T1) : MIPS_LBUX(T2, T2, T1));
 	EMIT_RAW_B(l_code, MIPS_BNE, T2, Z0);
 	EMIT_RAW(MIPS_NOP);
+	LABEL_AT(l_store);
 	EMIT_RAW(MIPS_JR(LR));
 	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
 
-	// frame buffer
-	LABEL_AT(l_dram);
-	EMIT_RAW_B(l_da, MIPS_BNE, T0, Z0);
+	LABEL_AT(l_not_ram);
+	EMIT_RAW(MIPS_XOR_IMM(T0, A2, 0x04/2));
+	EMIT_RAW_B(l_fb, MIPS_BEQ, T0, Z0);
 	EMIT_RAW(MIPS_XOR_IMM(T0, A3, 0xc0/2));
+
+	// data array
+	EMIT_RAW_B(l_other, MIPS_BNE, T0, Z0);
+	EMIT_RAW(MIPS_LW(T2, CONTEXT_REG, offsetof(SH2, p_drcblk_da)));
+	if (size == 0)
+		EMIT_OFFSET(T1, 12);
+	else
+		EMIT_RAW(MIPS_AND_IMM(T1, A0, 0x1000 - (1 << size)));
+	EMIT_RAW(MIPS_LSR_IMM(T3, T1, SH2_DRCBLK_DA_SHIFT));
+	EMIT_RAW(size == 2 ? MIPS_LHX(T2, T2, T3) : MIPS_LBUX(T2, T2, T3));
+	EMIT_DATA();
+	EMIT_RAW_B(l_code_da, MIPS_BNE, T2, Z0);
+	EMIT_RAW(MIPS_ADD_REG(T3, T1, CONTEXT_REG));
+	EMIT_RAW(MIPS_JR(LR));
+	EMIT_RAW(MIPS_OP_IMM(op, d, T3, offsetof(SH2, data_array)));
+
+	// frame buffer
+	LABEL_AT(l_fb);
 	EMIT_RAW(MIPS_LW(T3, CONTEXT_REG, offsetof(SH2, p_dram)));
 	EMIT_OFFSET(T1, 17);
 	if (size == 0)	// 0 isn't written
@@ -1813,20 +1848,6 @@ static __inline__ void emith_sh2_fast_write(int size)
 		EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
 	else
 		EMIT_RAW(MIPS_NOP);
-
-	// data array
-	LABEL_AT(l_da);
-	EMIT_RAW_B(l_other, MIPS_BNE, T0, Z0);
-	EMIT_RAW(MIPS_LW(T2, CONTEXT_REG, offsetof(SH2, p_drcblk_da)));
-	EMIT_OFFSET(T1, 12);
-	EMIT_RAW(MIPS_LSR_IMM(T3, T1, SH2_DRCBLK_DA_SHIFT));
-	EMIT_RAW(MIPS_ADD_REG(T2, T2, T3));
-	EMIT_RAW(MIPS_OP_IMM(size == 2 ? OP_LHU : OP_LBU, T2, T2, 0));
-	EMIT_DATA();
-	EMIT_RAW_B(l_code_da, MIPS_BNE, T2, Z0);
-	EMIT_RAW(MIPS_ADD_REG(T3, T1, CONTEXT_REG));
-	EMIT_RAW(MIPS_JR(LR));
-	EMIT_RAW(MIPS_OP_IMM(op, d, T3, offsetof(SH2, data_array)));
 
 	// anything else, and if there's code
 	LABEL_AT(l_other);
