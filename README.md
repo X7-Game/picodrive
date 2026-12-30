@@ -48,10 +48,11 @@ Arcade was nearly unchanged at 57.11 versus 57.05 pictures/s. Neither
 game drew every frame. See the [three-game comparison](tools/32x-test/d39o01.md)
 for skips, audio recoveries and save-state checks.
 
-The next two builds were tested off the handheld. In the same difficult
-Star Wars Arcade scenes, [d39ae3](tools/32x-test/d39ae3.md) and then
-[d39an8](tools/32x-test/d39an8.md) took fewer simulated cycles. Neither
-has been measured for frame skips or audio recoveries on the R36SX.
+The next three builds were tested off the handheld. After
+[d39ae3](tools/32x-test/d39ae3.md) and [d39an8](tools/32x-test/d39an8.md),
+[d39av3](tools/32x-test/d39av3.md) reduced the number of Star Wars Arcade
+steps over 15 million simulated cycles from 56 to 50 out of 192. These
+are not measured frame skips or audio recoveries on the R36SX.
 
 ### Previous 33-game comparison
 
