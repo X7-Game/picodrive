@@ -35,12 +35,17 @@ static int REGPARM(2) sh2_irq_cb(SH2 *sh2, int level)
 
 static int sh2_irl_level(int irqs)
 {
+#ifdef SH2_FAST_MAP
+  // Bit 0 represents level zero and makes CLZ defined for an empty mask.
+  return (31 - __builtin_clz(irqs | 1)) * 2;
+#else
   // find top bit = highest irq number (0 <= irl <= 14/2) by binary search
   int lvl = 0;
   if (irqs >= 0x10)     lvl += 8, irqs >>= 4;
   if (irqs >= 0x04)     lvl += 4, irqs >>= 2;
   if (irqs >= 0x02)     lvl += 2, irqs >>= 1;
   return lvl;
+#endif
 }
 
 // MUST specify active_sh2 when called from sh2 memhandlers, so the peer can
@@ -67,7 +72,7 @@ void p32x_update_irls(SH2 *active_sh2, unsigned int m68k_cycles)
     lvl = sh2_irl_level(Pico32x.sh2irqi[osh2->is_slave]);
     level = lvl > osh2->pending_int_irq ? lvl : osh2->pending_int_irq;
     if ((osh2->state & SH2_STATE_RUN) || lvl != osh2->pending_irl ||
-        level > ((SH2_SR_CUR(osh2) >> 4) & 0x0f))
+        (level && level > ((SH2_SR_CUR(osh2) >> 4) & 0x0f)))
       p32x_sync_other_sh2(active_sh2, m68k_cycles);
   }
 

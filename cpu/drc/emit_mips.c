@@ -1911,6 +1911,33 @@ static __inline__ void emith_sh2_fast_write(int size)
 } while (0)
 
 /* mh:ml += rn*rm, does saturation if required by S bit. rn, rm must be TEMP */
+#ifdef SH2_FAST_MAP
+/* Test S and sign-extend MACH while the multiply is in flight. */
+#define emith_sh2_macl(ml, mh, rn, rm, sr) do { \
+	u32 *done_, *fits_; \
+	emith_flush(); \
+	EMIT_RAW(MIPS_MULT(rn, rm)); \
+	EMIT_RAW(MIPS_SEH_REG(AT, mh)); \
+	EMIT_RAW(MIPS_AND_IMM(FNZ, sr, S)); \
+	EMIT_RAW(MIPS_OP_REG(FN_MOVN, _, mh, AT, FNZ)); \
+	EMIT_RAW(MIPS_MFLO(AT)); \
+	EMIT_RAW(MIPS_MFHI(rn)); \
+	EMIT_RAW(MIPS_ADD_REG(ml, ml, AT)); \
+	EMIT_RAW(MIPS_ADD_REG(mh, mh, rn)); \
+	EMIT_RAW(MIPS_SLTU_REG(AT, ml, AT)); \
+	EMIT_RAW_B(done_, MIPS_BEQ, FNZ, Z0); \
+	EMIT_RAW(MIPS_ADD_REG(mh, mh, AT)); \
+	/* A signed 48-bit result has MACH == (s16)MACH. */ \
+	EMIT_RAW(MIPS_SEH_REG(AT, mh)); \
+	EMIT_RAW_B(fits_, MIPS_BEQ, mh, AT); \
+	EMIT_RAW(MIPS_LSR_IMM(AT, mh, 31)); \
+	EMIT_RAW(MIPS_ADD_IMM(ml, AT, -1)); \
+	EMIT_RAW(MIPS_ADD_IMM(mh, AT, 0x7fff)); \
+	LABEL_AT(fits_); \
+	LABEL_AT(done_); \
+	emith_cmp_rs = emith_cmp_rt = -1; \
+} while (0)
+#else
 #define emith_sh2_macl(ml, mh, rn, rm, sr) do {   \
 	emith_tst_r_imm(sr, S);                   \
 	EMITH_SJMP_START(DCOND_EQ);               \
@@ -1935,6 +1962,7 @@ static __inline__ void emith_sh2_fast_write(int size)
 	EMITH_SJMP_END(DCOND_EQ);                 \
 	EMITH_SJMP_END(DCOND_EQ);                 \
 } while (0)
+#endif
 
 /* mh:ml += rn*rm, does saturation if required by S bit. rn, rm must be TEMP */
 #define emith_sh2_macw(ml, mh, rn, rm, sr) do {   \
@@ -1961,6 +1989,26 @@ static __inline__ void emith_sh2_fast_write(int size)
 	EMITH_SJMP_END(DCOND_EQ);                 \
 	EMITH_SJMP_END(DCOND_EQ);                 \
 } while (0)
+
+#ifdef SH2_FAST_MAP
+#define emith_sh2_swapb(d, s) do { \
+	EMIT(MIPS_OP3_REG(FN3_BSHFL, BS_SBH, AT, _, s)); \
+	if (d != s) EMIT(MIPS_MOVE_REG(d, s)); \
+	EMIT(MIPS_INS_IMM(d, AT, 0, 16)); \
+} while (0)
+
+/* Compute both carries before replacing T. d may alias either addend. */
+#define emith_sh2_addc(d, a, b, sr) do { \
+	EMIT(MIPS_ADD_REG(FNZ, a, b)); \
+	EMIT(MIPS_AND_IMM(AT, sr, T)); \
+	EMIT(MIPS_SLTU_REG(FC, FNZ, a)); \
+	EMIT(MIPS_ADD_REG(d, FNZ, AT)); \
+	EMIT(MIPS_SLTU_REG(AT, d, AT)); \
+	EMIT(MIPS_OR_REG(FC, FC, AT)); \
+	EMIT(MIPS_INS_IMM(sr, FC, 0, 1)); \
+	emith_cmp_rs = emith_cmp_rt = -1; \
+} while (0)
+#endif
 
 #define emith_write_sr(sr, srcr) do { \
 	if (__mips_isa_rev < 2) { \

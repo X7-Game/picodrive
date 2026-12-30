@@ -238,21 +238,9 @@ void p32x_pwm_write16(u32 a, unsigned int d, SH2 *sh2, unsigned int m68k_cycles)
   consume_fifo(sh2, m68k_cycles);
 
   a &= 0x0e;
-  switch (a/2) {
-    case 0/2: // control
-      // avoiding pops..
-      if ((Pico32x.regs[0x30 / 2] & 0x0f) == 0)
-        Pico32xMem->pwm_fifo[0][0] = Pico32xMem->pwm_fifo[1][0] = 0;
-      Pico32x.regs[0x30 / 2] = d;
-      p32x_pwm_ctl_changed();
-      Pico32x.pwm_irq_cnt = pwm.irq_reload; // ?
-      break;
-    case 2/2: // cycle
-      Pico32x.regs[0x32 / 2] = d & 0x0fff;
-      p32x_pwm_ctl_changed();
-      break;
-    case 8/2: // MONO
-    case 6/2: // R ch
+  // Keep sample writes out of the control-register switch.
+  if (a >= 4 && a <= 8) {
+    if (a != 4) { // R or MONO
       fifo = Pico32xMem->pwm_fifo[1];
       idx = Pico32xMem->pwm_index[1];
       if (Pico32x.pwm_p[1] < 3) {
@@ -273,17 +261,33 @@ void p32x_pwm_write16(u32 a, unsigned int d, SH2 *sh2, unsigned int m68k_cycles)
         Pico32xMem->pwm_index[1] = idx;
       }
       fifo[(idx+Pico32x.pwm_p[1]) % 4] = (d - 1) & 0x0fff;
-      if (a != 8) break; // fallthrough if MONO
-    case 4/2: // L ch
-      fifo = Pico32xMem->pwm_fifo[0];
-      idx = Pico32xMem->pwm_index[0];
-      if (Pico32x.pwm_p[0] < 3)
-        Pico32x.pwm_p[0]++;
-      else {
-        idx = (idx+1) % 4;
-        Pico32xMem->pwm_index[0] = idx;
-      }
-      fifo[(idx+Pico32x.pwm_p[0]) % 4] = (d - 1) & 0x0fff;
+      if (a != 8) return;
+    }
+    // L or MONO
+    fifo = Pico32xMem->pwm_fifo[0];
+    idx = Pico32xMem->pwm_index[0];
+    if (Pico32x.pwm_p[0] < 3)
+      Pico32x.pwm_p[0]++;
+    else {
+      idx = (idx+1) % 4;
+      Pico32xMem->pwm_index[0] = idx;
+    }
+    fifo[(idx+Pico32x.pwm_p[0]) % 4] = (d - 1) & 0x0fff;
+    return;
+  }
+
+  switch (a/2) {
+    case 0/2: // control
+      // avoiding pops..
+      if ((Pico32x.regs[0x30 / 2] & 0x0f) == 0)
+        Pico32xMem->pwm_fifo[0][0] = Pico32xMem->pwm_fifo[1][0] = 0;
+      Pico32x.regs[0x30 / 2] = d;
+      p32x_pwm_ctl_changed();
+      Pico32x.pwm_irq_cnt = pwm.irq_reload; // ?
+      break;
+    case 2/2: // cycle
+      Pico32x.regs[0x32 / 2] = d & 0x0fff;
+      p32x_pwm_ctl_changed();
       break;
   }
 }

@@ -3145,6 +3145,106 @@ static void emit_do_static_regs(int is_write, int tmpr)
   }
 }
 
+#if defined(SH2_FAST_MAP) && !DRC_DEBUG && !defined(DRC_CMP) && !defined(PDB)
+#define SH2_FAST_GROUPS
+// These helpers only touch direct memory. On a miss, run the original code
+// with the registers and memory exactly as they were on entry.
+static int sh2_dot4(SH2 *sh2, unsigned op)
+{
+  unsigned rn = GET_Rn(), rm = GET_Rm();
+  u32 a = sh2->r[rn] - 0x06000000, b = sh2->r[rm] - 0x06000000;
+  const u32 *ram = sh2->p_sdram;
+  u64 sum = 0;
+
+  // Saturation would have to be applied after each MAC.L.
+  if ((sh2->sr & S) || a > 0x3ffff - 36 || b > 0x3ffff - 12)
+    return 0;
+  for (int i = 0; i < 4; i++) {
+    s32 x = CPU_BE2(ram[(a + 12*i) >> 2]);
+    s32 y = CPU_BE2(ram[(b + 4*i) >> 2]);
+    sum += (u64)((s64)x * y);
+  }
+  sh2->r[rn] += 40;
+  sh2->r[rm] += 16;
+  sh2->macl = sum;
+  sh2->mach = sum >> 32;
+  return 1;
+}
+
+static int sh2_scaled_words(SH2 *sh2, unsigned op)
+{
+  unsigned rn = GET_Rn(), rm = GET_Rm(), n = op >> 24;
+  unsigned rt = (op >> 12) & 15, rk = (op >> 16) & 15, rd = (op >> 20) & 15;
+  u32 addr = sh2->r[rd], hi = sh2->r[0], lo = sh2->r[rn];
+  u32 dh = sh2->r[rk], dl = sh2->r[rm];
+  const u16 *src = sh2->p_sdram;
+  u16 *dst = sh2->p_dram;
+  s32 word = 0;
+
+  // At most 8 steps of -4..+4 words: R0+R0 stays in the SDRAM mirrors.
+  // All predecrement stores must land in the frame buffer's overwrite image.
+  if (addr < 0x24020000 + 2*n || addr > 0x24040000 ||
+      hi - 0x03000020 >= 0xffffc0 || dh + 4 >= 8 || dl == ~0u)
+    return 0;
+  dst += (addr - 0x24020000) >> 1;
+  // dl+T cannot wrap, and adding a negative dh to this range always sets T.
+  u32 add = dl + (sh2->sr & T), t = dh >> 31;
+  for (unsigned i = 0; i < n; i++) {
+    word = (s16)src[hi & 0x1ffff];
+    lo += add;
+    hi += dh + (lo < add);
+    add = dl + t;
+    dst--;
+    u32 v = word;
+    __asm__("cmpu.eq.qb %0, $0\n\tpick.qb %0, %1, %0" : "+r"(v) : "r"((u32)*dst));
+    *dst = v;
+  }
+  sh2->r[0] = hi;
+  sh2->r[rn] = lo;
+  sh2->r[rd] = addr - 2*n;
+  sh2->r[rt] = word;
+  // The ordinary MOV.Ws flush cycles *before* each access. Only the last
+  // store's cycle is still pending in the code shared by both paths.
+  sh2->sr = ((sh2->sr & ~T) | t) - ((4*n - 1) << 12);
+  return 1;
+}
+
+static int match_data_group(const u16 *p, int len, const u8 *flags, u32 *arg)
+{
+  unsigned op = *p;
+  int n;
+
+  if (op == 0x0028) {
+    // CLRMAC; MAC.L @Rm+,@Rn+; (ADD #8,Rn; MAC.L @Rm+,@Rn+) x 3
+    if (len < 8 || (p[1] & 0xf00f) != 0x000f ||
+        (p[1] & 0xf00) == ((p[1] << 4) & 0xf00) ||
+        p[2] != (0x7008 | (p[1] & 0xf00)) ||
+        p[1] != p[3] || p[1] != p[5] || p[1] != p[7] ||
+        p[2] != p[4] || p[2] != p[6])
+      return 0;
+    n = 8;
+    *arg = p[1];
+  } else {
+    // ADDC Rm,Rn; MOV.W @(R0,R0),Rt; ADDC Rk,R0; MOV.W Rt,@-Rd
+    if (len < 12 || (p[1] & 0xf0ff) != 0x000d ||
+        (p[2] & 0xff0f) != 0x300e || (p[3] & 0xf0ff) != (0x2005 | ((p[1] >> 4) & 0xf0)))
+      return 0;
+    unsigned rt = (p[1] >> 8) & 15, rk = (p[2] >> 4) & 15, rd = (p[3] >> 8) & 15;
+    if (count_bits(BITMASK6(0, GET_Rn(), GET_Rm(), rt, rk, rd)) != 6)
+      return 0;
+    for (n = 4; n+4 <= len && n < 32 && !memcmp(p, p+n, 4*sizeof(*p)); n += 4)
+      ;
+    if (n < 12)
+      return 0;
+    *arg = (op & 0xff0) | (rt << 12) | (rk << 16) | (rd << 20) | ((n/4) << 24);
+  }
+  for (int i = 1; i < n; i++)
+    if (flags[i] & (OF_BTARGET | OF_DELAY_OP))
+      return 0;
+  return n;
+}
+#endif
+
 #if DIV_OPTIMIZER
 // divide operation replacement functions, called by compiled code. Only the
 // 32:16 cases and the 64:32 cases described in the SH2 prog man are replaced.
@@ -3417,6 +3517,10 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
   struct op_data *opd;
   int blkid_main = 0;
   int skip_op = 0;
+#ifdef SH2_FAST_GROUPS
+  int group_end = -1;
+  u32 *group_jump = NULL;
+#endif
   int tmp, tmp2;
   int cycles;
   int i, v;
@@ -3884,6 +3988,33 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
       if (delay_dep_bk & ~BITMASK2(SHR_PC, SHR_PR))
         dbg(1, "unhandled delay_dep_bk: %x", delay_dep_bk);
     }
+
+#ifdef SH2_FAST_GROUPS
+    if (i > group_end && !(op_flags[i] & OF_DELAY_OP) && !drcf.pinning &&
+        !drcf.polling && !drcf.test_irq && (op == 0x0028 || (op & 0xf00f) == 0x300e)) {
+      u32 arg;
+      int n = match_data_group(&FETCH_OP(pc - 2), 1 + (end_pc - pc)/2, op_flags+i, &arg);
+      if (n) {
+        rcache_set_usage_discard(0);
+        // MAC.L doesn't flush cycles, so its entire cost remains common.
+        if (op != 0x0028) {
+          sr = rcache_get_reg(SHR_SR, RC_GR_RMW, NULL);
+          FLUSH_CYCLES(sr);
+          rcache_unlock_all();
+        }
+        rcache_flush();
+        emit_do_static_regs(1, 0);
+        emith_pass_arg_r(4, CONTEXT_REG);
+        emith_move_r_imm(5, arg);
+        emith_abicall((op == 0x0028 ? sh2_dot4 : sh2_scaled_words));
+        emit_do_static_regs(0, 0);
+        emith_flush();
+        EMIT_RAW_B(group_jump, MIPS_BNE, RET_REG, Z0);
+        EMIT_RAW(MIPS_NOP);
+        group_end = i + n - 1;
+      }
+    }
+#endif
 
     // inform cache about future register usage
     u32 late = 0;             // regs read by future ops
@@ -4525,9 +4656,13 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
         {
           EMITH_HINT_COND(DCOND_CS);
           if (op & 4) { // adc
+#ifdef emith_sh2_addc
+            emith_sh2_addc(tmp, tmp3, tmp2, sr);
+#else
             emith_tpop_carry(sr, 0);
             emith_adcf_r_r_r(tmp, tmp3, tmp2);
             emith_tpush_carry(sr, 0);
+#endif
           } else {
             emith_tpop_carry(sr, 1);
             emith_sbcf_r_r_r(tmp, tmp3, tmp2);
@@ -4914,6 +5049,9 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
           emith_mvn_r_r(tmp2, tmp);
           break;
         case 0x08: // SWAP.B Rm,Rn        0110nnnnmmmm1000
+#ifdef emith_sh2_swapb
+          emith_sh2_swapb(tmp2, tmp);
+#else
           tmp3 = tmp2;
           if (tmp == tmp2)
             tmp3 = rcache_get_tmp();
@@ -4926,6 +5064,7 @@ static void REGPARM(2) *sh2_translate(SH2 *sh2, int tcache_id)
           rcache_free_tmp(tmp4);
           if (tmp == tmp2)
             rcache_free_tmp(tmp3);
+#endif
           break;
         case 0x09: // SWAP.W Rm,Rn        0110nnnnmmmm1001
           emith_rol(tmp2, tmp, 16);
@@ -5108,6 +5247,16 @@ end_op:
 #endif
 
     cycles += opd->cycles;
+
+#ifdef SH2_FAST_GROUPS
+    if (i == group_end) {
+      // Both paths rejoin with only the static registers mapped.
+      rcache_set_usage_discard(0);
+      rcache_flush();
+      emith_flush();
+      LABEL_AT(group_jump);
+    }
+#endif
 
     if (op_flags[i+1] & OF_DELAY_OP) {
       do_host_disasm(tcache_id);

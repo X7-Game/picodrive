@@ -3,8 +3,9 @@
  * instruction cache has 32 KB in 4 ways, and it knows where 32 pieces of 32 KB
  * are. The order comes from a program that tries out orders on recordings of
  * what 95 scenes from 32X games run, and counts the misses of both. It fits
- * the code that GCC 14 makes with X7 Game's options; other code still has what
- * is used together in one place.
+ * the code that GCC 14 makes with X7 Game's options. The MAX expressions
+ * keep the following groups on their profiled cache sets when code shrinks,
+ * but allow them to move forward when another build needs more space.
  *
  * The functions that aren't here come behind. A name that doesn't exist
  * anymore does no harm.
@@ -12,7 +13,7 @@
 .text :
 {
   . = ALIGN(0x8000);
-  . = . + 0x0;
+  HIDDEN(__hot = .);
   *(.text.Cz80_Exec .text.Cz80_Exec.lto_priv.*)
   *(.text.OP_0x0A00 .text.OP_0x0A00.lto_priv.*)
   *(.text.sh2_peripheral_write16 .text.sh2_peripheral_write16.lto_priv.*)
@@ -57,6 +58,7 @@
   *(.text.sh2_peripheral_write8 .text.sh2_peripheral_write8.lto_priv.*)
   *(.text.OP_0x1F00 .text.OP_0x1F00.lto_priv.*)
   *(.text.p32x_update_irls.*part*)
+  . = MAX(., __hot + 0xcb80);
   *(.text.TileFlip .text.TileFlip.lto_priv.*)
   *(.text.p32x_pwm_irq_event .text.p32x_pwm_irq_event.lto_priv.*)
   *(.text.OP_0x10B0 .text.OP_0x10B0.lto_priv.*)
@@ -72,6 +74,7 @@
   *(.text.rcache_invalidate .text.rcache_invalidate.lto_priv.*)
   *(.text.emith_log_imm .text.emith_log_imm.lto_priv.*)
   *(.text.PicoSyncZ80 .text.PicoSyncZ80.lto_priv.*)
+  . = MAX(., __hot + 0xd960);
   *(.text.PicoVideoFIFOHint .text.PicoVideoFIFOHint.lto_priv.*)
   *(.text.OP_0xC0F0 .text.OP_0xC0F0.lto_priv.*)
   *(.text.scan_block .text.scan_block.lto_priv.*)
@@ -164,6 +167,7 @@
   *(.text.YM2612Write_.*isra*)
   *(.text.dr_activate_block .text.dr_activate_block.lto_priv.*)
   *(.text.sh2_translate .text.sh2_translate.lto_priv.*)
+  . = MAX(., __hot + 0x2efe0);
   *(.text.emit_memhandler_read_rr .text.emit_memhandler_read_rr.lto_priv.*)
   *(.text.emit_branch_linkage_code.*constprop*)
   *(.text.OP_0x4EF0 .text.OP_0x4EF0.lto_priv.*)

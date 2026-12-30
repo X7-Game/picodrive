@@ -82,7 +82,7 @@ int sh2_irl_irq(SH2 *sh2, int level, int nested_call)
 		level = sh2->pending_int_irq;
 	sh2->pending_level = level;
 
-	taken = (level > ((SH2_SR_CUR(sh2) >> 4) & 0x0f));
+	taken = level && (level > ((SH2_SR_CUR(sh2) >> 4) & 0x0f));
 	if (taken) {
 		if (!nested_call) {
 			// not in memhandler, so handle this now (recompiler friendly)

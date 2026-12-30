@@ -46,9 +46,6 @@ static void counted_poll(void)
 	memcpy(p32x_sh2_get_mem_ptr(pc, &mask, &msh2), code, sizeof(code));
 	code[1] = 0x8800; /* CMP/EQ #0,R0 */
 	memcpy(p32x_sh2_get_mem_ptr(pc + 32, &mask, &msh2), code, sizeof(code));
-	msh2.p_sdram = Pico32xMem->sdram;
-	msh2.fast_map[3][0] = (uptr)msh2.p_sdram;
-	msh2.fast_map[3][2] = 0x3fffe;
 	msh2.fast_map[4][2] = msh2.fast_map[0x13][2] = (uptr)port | MAP_FLAG;
 
 	for (unsigned i = 0; i < ARRAY_SIZE(bases); i++)
@@ -60,6 +57,112 @@ static void counted_poll(void)
 		int used = run(pc, bases[i], counts[j], budget, &got);
 		assert(used == cycles && reads == n);
 		assert(!memcmp(&got, &ref, sizeof(got)));
+	}
+}
+
+/* Check the carry through an in-place swap, and both ends of 48-bit MAC.L. */
+static void arithmetic(void)
+{
+	const u32 pc = 0x02004000;
+	const u16 code[] = {
+		0x311e, 0x6118, 0x0229, /* ADDC R1,R1; SWAP.B R1,R1; MOVT R2 */
+		0x045f, 0xaffe, 0x0009  /* MAC.L @R5+,@R4+; BRA .; NOP */
+	};
+	const struct {
+		u32 hi, lo, factor, out_hi, out_lo, sr;
+	} cases[] = {
+		{ 0x12345678, ~0u, 1, 0x12345679, 0, 0 },
+		{ 0xdead7fff, ~0u, 1, 0x7fff, ~0u, 2 },
+		{ 0xbeef8000, 0, ~0u, 0x8000, 0, 2 },
+		{ 0xffff8000, 1, ~0u, 0xffff8000, 0, 2 },
+	};
+	u32 mask, *data = msh2.p_sdram;
+
+	memcpy(p32x_sh2_get_mem_ptr(pc, &mask, &msh2), code, sizeof(code));
+	data[0] = CPU_BE2(1);
+	for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+		data[1] = CPU_BE2(cases[i].factor);
+		msh2.pc = pc;
+		msh2.sr = cases[i].sr | 1;
+		msh2.r[1] = (i & 1) ? 0x92345678 : 0x12345678;
+		msh2.r[4] = 0x06000000;
+		msh2.r[5] = 0x06000004;
+		msh2.mach = cases[i].hi;
+		msh2.macl = cases[i].lo;
+		sh2_execute_drc(&msh2, 1);
+		assert(msh2.r[1] == 0x2468f1ac && msh2.r[2] == (i & 1));
+		assert(msh2.sr == (cases[i].sr | (i & 1)));
+		assert(msh2.mach == cases[i].out_hi && msh2.macl == cases[i].out_lo);
+	}
+}
+
+/* Stop at the next block entry, including any cycle debt in the check. */
+static void run_group(u32 pc, int cycles, struct sh2_state *out)
+{
+	msh2.pc = pc;
+	msh2.macl = msh2.mach = 0;
+	int left = sh2_execute_drc(&msh2, 1);
+	assert(left == 1 - cycles);
+	sh2_core_get(out);
+	out->pc -= pc;
+}
+
+/* Compare each fast path and its fallback with an equivalent scalar block. */
+static void data_groups(void)
+{
+	const u32 pc = 0x02006000;
+	u32 mask;
+	u16 *code = p32x_sh2_get_mem_ptr(pc, &mask, &msh2);
+	u16 *src = msh2.p_sdram, *dst = Pico32xMem->dram[0];
+	struct sh2_state ref, got;
+	/* CLRMAC; MAC.L @R10+,@R1+ interleaved with ADD #8,R1; BRA .; NOP */
+	const u16 mac[] = { 0x0028, 0x01af, 0x7108, 0x01af, 0x7108, 0x01af,
+			    0x7108, 0x01af, 0xaffe, 0x0009 };
+	/* ADDC R13,R8; MOV.W @(R0,R0),R1; ADDC R14,R0; MOV.W R1,@-R6 */
+	const u16 step[] = { 0x38de, 0x010d, 0x30ee, 0x2615 };
+
+	msh2.p_dram = dst;
+	for (unsigned i = 0; i < 0x20000; i++)
+		src[i] = (i * 0x9e37) & ((i & 3) ? 0xffff : 0xff00);
+	memcpy(code, mac, sizeof(mac));
+	memcpy(code + 16, mac, sizeof(mac));
+	code[16] = 0x0009; /* NOP: accumulator already zero */
+	for (int i = 0; i < 32; i++) {
+		for (int alt = 0; alt < 2; alt++) {
+			msh2.sr = i & 3; /* S requires saturation after each product */
+			msh2.r[1] = 0x06000000 + i;
+			msh2.r[10] = 0x0603fff0 + (i & 7);
+			run_group(pc + alt*32, 16, alt ? &ref : &got);
+		}
+		assert(!memcmp(&ref, &got, sizeof(got)));
+	}
+
+	for (int n = 3; n <= 8; n++) {
+		u16 words[8], *p = code + 128*n;
+		for (int i = 0; i < n; i++) {
+			memcpy(p + 4*i, step, sizeof(step));
+			memcpy(p + 64 + 4*i, step, sizeof(step));
+			if (i & 1)
+				p[64 + 4*i] = 0x38ce; /* same addend in R12 breaks the run */
+		}
+		p[4*n] = p[64 + 4*n] = 0xaffe;
+		p[4*n+1] = p[64 + 4*n+1] = 0x0009;
+		for (int i = 0; i < 128; i++) {
+			for (int alt = 0; alt < 2; alt++) {
+				memset(dst, 0xa5, sizeof(words));
+				msh2.sr = i & 3;
+				msh2.r[0] = 0x0301ffc0 + i;
+				msh2.r[6] = 0x24020010;
+				msh2.r[8] = 0xffffffc0 + i;
+				msh2.r[12] = msh2.r[13] = (i & 4) ? ~0u : 0x87654321;
+				msh2.r[14] = (i >> 3) - 8;
+				run_group(pc + 256*n + alt*128, 4*n, alt ? &ref : &got);
+				if (!alt)
+					memcpy(words, dst, sizeof(words));
+			}
+			assert(!memcmp(&ref, &got, sizeof(got)));
+			assert(!memcmp(words, dst, sizeof(words)));
+		}
 	}
 }
 
@@ -141,7 +244,13 @@ static void evict_all(void)
 int main(void)
 {
 	sh2_core_init();
+	msh2.p_sdram = Pico32xMem->sdram;
+	msh2.fast_map[3][0] = (uptr)msh2.p_sdram;
+	msh2.fast_map[3][2] = 0x3fffe;
+	msh2.fast_map[3][3] = 0x3fffc;
 	counted_poll();
+	arithmetic();
+	data_groups();
 	overlapping_blocks();
 	evict_all();
 }
