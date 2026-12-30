@@ -6,8 +6,9 @@ for [X7 Game](https://github.com/MarsInsanity/X7Game) on the R36SX handheld
 (one MIPS 74Kc at 900 MHz). It includes changes from
 [irixxxx/picodrive](https://github.com/irixxxx/picodrive) through `ea492cc`.
 
-In uncapped tests, 32X games ran **1.59 times as fast** on average as with
-the core in X7 Game 0.6.0-rc4. Save states keep their format.
+In uncapped tests, 32X games ran **1.61 times as fast** on average as with
+the core in X7 Game 0.6.0-rc4. With the screen and speaker on, 30 of 33
+scenes ran without a skipped frame or an audio underrun recovery.
 
 The original's readme is [below](#the-originals-readme).
 
@@ -15,53 +16,54 @@ The original's readme is [below](#the-originals-readme).
 
 ### R36SX measurements
 
-We ran the same 33 scenes on the handheld with the installed core, this fork
-at `95aeca8a` and the new build. Each run started from a save state with
-scripted input. After 421 warm-up frames we timed 600 frames, drawing every
-picture and generating sound, without sending either to the screen or speaker.
+We compared `a9192c46` (r36r2) and `6bdc7294` (p3x001) on the handheld
+with the same 33 scripted scenes as in the earlier rc4 test. Each run
+started from a save state. After 421 warm-up frames we timed 600 frames,
+drawing every picture and generating sound, without sending either to
+the screen or speaker.
 
-| Uncapped frames per second | X7 Game rc4 | `95aeca8a` | New |
+| Uncapped frames per second | X7 Game rc4 | r36r2 | p3x001 |
 |---|---:|---:|---:|
-| After Burner Complete | 44.2 | 61.6 | 66.5 |
-| Star Wars Arcade | 43.9 | 61.0 | 64.4 |
-| Kolibri | 54.9 | 88.4 | 85.6 |
-| Virtua Fighter | 56.3 | 79.0 | 81.4 |
-| Cosmic Carnage | 68.6 | 141.9 | 144.7 |
-| Mean of all 33 scenes | 70.6 | 110.6 | 113.0 |
+| After Burner Complete | 44.2 | 66.0 | 68.0 |
+| Star Wars Arcade | 43.9 | 64.3 | 66.2 |
+| Kolibri | 54.9 | 85.3 | 89.5 |
+| Virtua Fighter | 56.3 | 82.1 | 82.3 |
+| Cosmic Carnage | 68.6 | 143.2 | 144.9 |
+| Mean of all 33 scenes | 70.6 | 113.2 | 114.2 |
 
-Averaging the speedup of each game gives **+59.4% over rc4** (33 faster)
-and **+2.4% over `95aeca8a`** (28 faster). That's one run per build and
-scene. In two more runs per build against `95aeca8a`, After Burner gained
-8.1% and Star Wars 6.2%, but Kolibri lost 3.9% and Doom 1.5%.
+Averaging the speedup of each game gives **+61.4% over rc4** (33 faster)
+and **+1.1% over r36r2** (31 faster). We took the median of three runs
+per fork build for After Burner, Star Wars, Kolibri, Doom and Golf, and
+one run otherwise. Golf measured 1.9% slower and WWF Raw 0.4% slower
+than r36r2. Small differences can be run-to-run variation.
 
 ### RetroArch with sound on
 
-With the screen and speaker on and automatic frame skipping enabled,
-the new build drew all 900 pictures without an audio underrun recovery
-in **30 of 33 scripted scenes**. The previous fork also managed 30, and
-rc4 managed 16. Golf missed one picture in two of three runs. After
-Burner and Star Wars still skipped frames and had underruns.
+With automatic frame skipping, p3x001 drew **29,467 of 29,700 pictures**
+and needed three audio underrun recoveries, compared with 29,403 and six
+on r36r2. Both drew all 900 pictures without a recovery in 30 scenes,
+up from 16 on rc4. Golf missed one picture in each run.
 
-| Pictures drawn out of 900 | X7 Game rc4 | `95aeca8a` | New | Drawn/s (new) |
+| Pictures drawn out of 900 | X7 Game rc4 | r36r2 | p3x001 | Drawn/s (p3x001) |
 |---|---:|---:|---:|---:|
-| After Burner Complete | 332 | 634 | 758 | 50.2 |
-| Star Wars Arcade | 430 | 679 | 747 | 48.4 |
-| Virtua Fighter | 554 | 900 | 900 | 60.0 |
+| After Burner Complete | 332 | 760 | 812 | 53.9 |
+| Star Wars Arcade | 430 | 744 | 756 | 49.8 |
+| Virtua Fighter | 554 | 900 | 900 | 59.9 |
 | Kolibri | 582 | 900 | 900 | 60.0 |
 | Cosmic Carnage | 825 | 900 | 900 | 60.0 |
 | Doom | 900 | 900 | 900 | 60.0 |
 
-After Burner ran at 59.6 emulation steps/s but drew only 50.2 pictures/s.
-The first two rows are medians of three runs per build. See the
+The first two rows are medians of three runs per build. In minute-long
+tests After Burner and Star Wars ran at 59.8 and 59.4 emulation steps/s
+but drew 55.2 and 55.0 pictures/s. Both still had audio underruns. See the
 [sound-on results for all 33 games](tools/32x-test/README.md) for
-draw rates, audio recoveries and longer runs.
+consecutive skips, recovery counts and how we measured them.
 
-Under MIPS QEMU, all 33 uncapped scenes matched `95aeca8a` over 1,320
-frames each (pictures, sound, final RAM and save state). With the same
-simulated audio buffer levels, the two builds also skipped the same
-frames in all 33 short gameplay tests and seven longer runs. Both builds
-played back each other's save states identically. These checks compare
-against the previous fork, not the older rc4 core.
+Under MIPS QEMU, p3x001 matched r36r2 in all 49 replay windows
+(pictures, sound, final RAM and save state). With identical simulated
+audio buffer levels, both skipped the same frames in all 33 gameplay
+tests and seven longer runs. Each played back the other's states
+identically in all 33 games. This does not imply identical rc4 playback.
 
 ### Earlier measurements with and without PWM IRQ optimization
 
