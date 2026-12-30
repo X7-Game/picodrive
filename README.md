@@ -8,8 +8,10 @@ for [X7 Game](https://github.com/MarsInsanity/X7Game) on the R36SX handheld
 
 In uncapped tests, build p3x001 ran 32X games **1.61 times as fast** on
 average as the core in X7 Game 0.6.0-rc4. With the screen and speaker on,
-the new MIPS layout (d39i04) reduced skipped pictures from 531 to 363
-across seven minute-long scenes compared with p3x001.
+the MIPS layout in d39i04 reduced skipped pictures from 531 to 363
+across seven minute-long scenes compared with p3x001. In a follow-up
+test, [d39o01](tools/32x-test/d39o01.md) more than halved After Burner's
+skips compared with d39i04. Star Wars Arcade still stalled.
 
 The original's readme is [below](#the-originals-readme).
 
@@ -39,6 +41,14 @@ one run otherwise. Golf measured 1.9% slower and WWF Raw 0.4% slower
 than r36r2. Small differences can be run-to-run variation.
 
 ### RetroArch with sound on
+
+In two minute-long runs per build, the SH2 changes in `ab1abd0b` (d39o01)
+raised After Burner Complete from 56.14 to 58.21 pictures/s. Star Wars
+Arcade was nearly unchanged at 57.11 versus 57.05 pictures/s. Neither
+game drew every frame. See the [three-game comparison](tools/32x-test/d39o01.md)
+for skips, audio recoveries and save-state checks.
+
+### Previous 33-game comparison
 
 We retested p3x001 alongside `e74c6d1e` (d39i04) with automatic frame
 skipping. Both drew all 900 pictures without an audio recovery in every
