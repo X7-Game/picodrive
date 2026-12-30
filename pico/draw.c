@@ -1624,6 +1624,13 @@ void FinalizeLine555(int sh, int line, struct PicoEState *est)
     if ((est->rendstatus & PDRAW_BORDER_32) && len < 320)
       pd += (320-len) / 2;
 #if 1
+#if defined(__mips__) && defined(MIPS_PREF30)
+    // Prepare only full cache lines overwritten by the palette conversion.
+    if (!((uintptr_t)pd & 31) && len == 320) {
+      for (int n = 0; n < 320; n += 16)
+        PREPARE32(pd + n);
+    }
+#endif
     h_copy(pd, 320, ps, 320, len, f_pal);
 #else
     extern void amips_clut(unsigned short *dst, unsigned char *src, unsigned short *pal, int count);

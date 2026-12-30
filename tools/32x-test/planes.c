@@ -1,11 +1,54 @@
-/* From the root: mipsel-linux-gcc -O2 -mdspr2 -fno-strict-aliasing
+/* From the root: mipsel-linux-gcc -O2 -mdspr2 -DMIPS_PREF30 -fno-strict-aliasing
  *   -ffunction-sections -I. tools/32x-test/planes.c -Wl,--gc-sections -o planes */
 #include <assert.h>
+#include <pico/pico_int.h>
+
+// PREF 30 can discard a whole line. QEMU treats it as a no-op.
+#if defined(__mips__) && defined(MIPS_PREF30)
+static unsigned prepared;
+static void prepare(u16 *p)
+{
+  assert(!((uintptr_t)p & 31));
+  assert(p == (u16 *)Pico.est.DrawLineDest + 16 * prepared);
+  memset(p, 0, 32);
+  prepared++;
+}
+#undef PREPARE32
+#define PREPARE32(p) prepare(p)
+#endif
 #include <pico/draw.c>
 
 struct Pico Pico;
 struct PicoMem PicoMem ALIGNED(32);
 PicoInterface PicoIn;
+void PicoDoHighPal555SMS(void) { assert(0); }
+
+static void palette_rows(void)
+{
+  u16 dst[384] ALIGNED(32), ref[384];
+  for (int i = 0; i < 256; i++)
+    Pico.est.HighPal[i] = 0x8000 | i;
+  for (int i = 0; i < 320; i++)
+    Pico.est.HighCol[8+i] = i;
+  for (int wide = 0; wide <= 1; wide++)
+  for (int off = 16; off < 32; off++) {
+    int start = off + (wide ? 0 : 32);
+    Pico.video.reg[12] = wide;
+    Pico.est.rendstatus = PDRAW_BORDER_32;
+    Pico.est.DrawLineDest = dst + off;
+    DrawLineDestIncrement = 640;
+    memset(dst, 0xa5, sizeof(dst));
+    memcpy(ref, dst, sizeof(dst));
+    for (int i = 0; i < (wide ? 320 : 256); i++)
+      ref[start+i] = Pico.est.HighPal[i & 255];
+    FinalizeLine555(0, 0, &Pico.est);
+    assert(!memcmp(dst, ref, sizeof(dst)));
+#if defined(__mips__) && defined(MIPS_PREF30)
+    assert(prepared == (wide && off == 16 ? 20 : 0));
+    prepared = 0;
+#endif
+  }
+}
 
 int main(void)
 {
@@ -46,4 +89,5 @@ int main(void)
     assert(status[0] == status[1]);
     assert(!memcmp(pixels[0], pixels[1], sizeof(pixels[0])));
   }
+  palette_rows();
 }

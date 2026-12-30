@@ -289,6 +289,19 @@ void FinalizeLine32xRGB555(int sh, int line, struct PicoEState *est)
   PicoScan32xEnd(l + (lines_sft_offs & 0xff)); \
   Pico.est.DrawLineDest = (char *)Pico.est.DrawLineDest + DrawLineDestIncrement32x; \
 
+#if defined(__mips__) && defined(MIPS_PREF30)
+// The MD and 32X rows can both be cold after a mid-frame sync.
+static inline void prefetch_pp(const u8 *md, const u8 *fb)
+{
+  for (int i = 0; i < 320; i += 32) {
+    __builtin_prefetch(md + i);
+    __builtin_prefetch(fb + i);
+  }
+}
+#else
+#define prefetch_pp(md, fb) ((void)0)
+#endif
+
 #define make_do_loop(name, pre_code, post_code, md_code)        \
 /* Direct Color Mode */                                         \
 static void do_loop_dc##name(unsigned short *dst,               \
@@ -337,6 +350,7 @@ static void do_loop_pp##name(unsigned short *dst,               \
     p32x = (u8 *)(dram + loffs) - h32;                          \
     if ((u8)(loffs+1))                                          \
       p32x += (lines_sft_offs >> 8) & 1;                        \
+    prefetch_pp(pmd, p32x);                                     \
     do_line_pp(dst, p32x, pmd, md_code);                        \
     post_code;                                                  \
     dst += DrawLineDestIncrement32x/2 - 320;                    \

@@ -1795,14 +1795,21 @@ static __inline__ void emith_sh2_fast_write(int size)
 	EMIT_RAW(MIPS_LW(T3, CONTEXT_REG, offsetof(SH2, p_sdram)));
 	EMIT_OFFSET(T1, 18);
 	EMIT_DATA();
-	EMIT_RAW_B(l_store, MIPS_BEQ, T2, Z0);
+	EMIT_RAW_B(l_store, size == 2 ? MIPS_BNE : MIPS_BEQ, T2, Z0);
 	EMIT_RAW(MIPS_ADD_REG(T3, T3, T1));
+	if (size == 2) {
+		// Keep the common longword store on the fall-through path.
+		EMIT_RAW(MIPS_JR(LR));
+		EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
+		LABEL_AT(l_store);
+	}
 	EMIT_RAW(MIPS_LW(T2, CONTEXT_REG, offsetof(SH2, p_drcblk_ram)));
 	EMIT_RAW(MIPS_LSR_IMM(T1, T1, SH2_DRCBLK_RAM_SHIFT));
 	EMIT_RAW(size == 2 ? MIPS_LHX(T2, T2, T1) : MIPS_LBUX(T2, T2, T1));
 	EMIT_RAW_B(l_code, MIPS_BNE, T2, Z0);
 	EMIT_RAW(MIPS_NOP);
-	LABEL_AT(l_store);
+	if (size != 2)
+		LABEL_AT(l_store);
 	EMIT_RAW(MIPS_JR(LR));
 	EMIT_RAW(MIPS_OP_IMM(op, d, T3, 0));
 
@@ -1857,13 +1864,7 @@ static __inline__ void emith_sh2_fast_write(int size)
 	LABEL_AT(l_code_da);
 	EMIT_RAW(MIPS_LW(A2, CONTEXT_REG, tab[size]));
 	EMIT_RAW(MIPS_LSL_IMM(A3, A3, 2));
-	// Save the word used by PREF so later translated code stays aligned.
-	if (size == 2)
-		EMIT_RAW(MIPS_LWX(CR, A2, A3));
-	else {
-		EMIT_RAW(MIPS_ADD_REG(A2, A2, A3));
-		EMIT_RAW(MIPS_LW(CR, A2, 0));
-	}
+	EMIT_RAW(MIPS_LWX(CR, A2, A3));
 	EMIT_RAW(MIPS_JR(CR));
 	EMIT_RAW(MIPS_MOVE_REG(A2, CONTEXT_REG));
 #undef EMIT_OFFSET
