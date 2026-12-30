@@ -1,5 +1,7 @@
 # 32X gameplay on the R36SX
 
+For the newer MIPS layout, see [d39i04 versus a fresh p3x001 run](d39i04.md).
+
 These are short tests on a 900 MHz R36SX running X7 Game 0.6.0-rc4,
 not uncapped core benchmarks. RetroArch scaled the picture for the screen,
 played sound through the speaker and skipped frames automatically.

@@ -6,9 +6,10 @@ for [X7 Game](https://github.com/MarsInsanity/X7Game) on the R36SX handheld
 (one MIPS 74Kc at 900 MHz). It includes changes from
 [irixxxx/picodrive](https://github.com/irixxxx/picodrive) through `ea492cc`.
 
-In uncapped tests, 32X games ran **1.61 times as fast** on average as with
-the core in X7 Game 0.6.0-rc4. With the screen and speaker on, 30 of 33
-scenes ran without a skipped frame or an audio underrun recovery.
+In uncapped tests, build p3x001 ran 32X games **1.61 times as fast** on
+average as the core in X7 Game 0.6.0-rc4. With the screen and speaker on,
+the new MIPS layout (d39i04) reduced skipped pictures from 531 to 363
+across seven minute-long scenes compared with p3x001.
 
 The original's readme is [below](#the-originals-readme).
 
@@ -39,31 +40,27 @@ than r36r2. Small differences can be run-to-run variation.
 
 ### RetroArch with sound on
 
-With automatic frame skipping, p3x001 drew **29,467 of 29,700 pictures**
-and needed three audio underrun recoveries, compared with 29,403 and six
-on r36r2. Both drew all 900 pictures without a recovery in 30 scenes,
-up from 16 on rc4. Golf missed one picture in each run.
+We retested p3x001 alongside `e74c6d1e` (d39i04) with automatic frame
+skipping. Both drew all 900 pictures without an audio recovery in every
+run of 30 of the 33 scenes. Golf skipped one picture in one of three runs
+on each build, bringing the count to 31 of 33 by median.
+After Burner and Star Wars still skipped frames and needed audio recoveries
+in every minute-long run.
 
-| Pictures drawn out of 900 | X7 Game rc4 | r36r2 | p3x001 | Drawn/s (p3x001) |
-|---|---:|---:|---:|---:|
-| After Burner Complete | 332 | 760 | 812 | 53.9 |
-| Star Wars Arcade | 430 | 744 | 756 | 49.8 |
-| Virtua Fighter | 554 | 900 | 900 | 59.9 |
-| Kolibri | 582 | 900 | 900 | 60.0 |
-| Cosmic Carnage | 825 | 900 | 900 | 60.0 |
-| Doom | 900 | 900 | 900 | 60.0 |
+| Game (3,600 steps) | Pictures/s, p3x001 → d39i04 | Longest skip (steps) | Audio recoveries |
+|---|---:|---:|---:|
+| After Burner Complete | 55.57 → 56.44 | 19 → 15 | 2 → 2 |
+| Star Wars Arcade | 54.90 → 57.03 | 24 → 31 | 6 → 2 |
 
-The first two rows are medians of three runs per build. In minute-long
-tests After Burner and Star Wars ran at 59.8 and 59.4 emulation steps/s
-but drew 55.2 and 55.0 pictures/s. Both still had audio underruns. See the
-[sound-on results for all 33 games](tools/32x-test/README.md) for
-consecutive skips, recovery counts and how we measured them.
+These are medians of three runs. Star Wars drew more pictures, but its
+longest pause grew. See the [paired tests of all 33 games](tools/32x-test/d39i04.md)
+and the [earlier comparison with rc4](tools/32x-test/README.md).
 
-Under MIPS QEMU, p3x001 matched r36r2 in all 49 replay windows
-(pictures, sound, final RAM and save state). With identical simulated
-audio buffer levels, both skipped the same frames in all 33 gameplay
-tests and seven longer runs. Each played back the other's states
-identically in all 33 games. This does not imply identical rc4 playback.
+Under MIPS QEMU, d39i04 matched p3x001 in all 49 replay windows
+(pictures, sound, final RAM and save state). The same frames were skipped
+in 40 tests with simulated audio buffer pressure. Each build played back
+the other's states identically in all 33 games. This does not imply
+identical rc4 playback.
 
 ### Earlier measurements with and without PWM IRQ optimization
 
