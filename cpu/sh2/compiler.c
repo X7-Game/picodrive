@@ -3149,21 +3149,28 @@ static void emit_do_static_regs(int is_write, int tmpr)
 #define SH2_FAST_GROUPS
 // These helpers only touch direct memory. On a miss, run the original code
 // with the registers and memory exactly as they were on entry.
+static inline u64 dot4(const u32 *a, const u32 *b)
+{
+  u64 sum = 0;
+#pragma GCC unroll 4
+  for (int i = 0; i < 4; i++) {
+    s32 x = CPU_BE2(a[3*i]);
+    s32 y = CPU_BE2(b[i]);
+    sum += (u64)((s64)x * y);
+  }
+  return sum;
+}
+
 static int sh2_dot4(SH2 *sh2, unsigned op)
 {
   unsigned rn = GET_Rn(), rm = GET_Rm();
   u32 a = sh2->r[rn] - 0x06000000, b = sh2->r[rm] - 0x06000000;
   const u32 *ram = sh2->p_sdram;
-  u64 sum = 0;
 
   // Saturation would have to be applied after each MAC.L.
   if ((sh2->sr & S) || a > 0x3ffff - 36 || b > 0x3ffff - 12)
     return 0;
-  for (int i = 0; i < 4; i++) {
-    s32 x = CPU_BE2(ram[(a + 12*i) >> 2]);
-    s32 y = CPU_BE2(ram[(b + 4*i) >> 2]);
-    sum += (u64)((s64)x * y);
-  }
+  u64 sum = dot4(ram + (a >> 2), ram + (b >> 2));
   sh2->r[rn] += 40;
   sh2->r[rm] += 16;
   sh2->macl = sum;
@@ -3199,6 +3206,14 @@ static inline int do_scaled_words(SH2 *sh2, unsigned op, int swap)
     u32 v = swap ? __builtin_bswap16(last) : word;
     __asm__("cmpu.eq.qb %0, $0\n\tpick.qb %0, %1, %0" : "+r"(v) : "r"((u32)*dst));
     *dst = v;
+  }
+  // Bit 0 marks a final ADDC, MOV.W, ADDC without a store.
+  if (!swap && (op & 1)) {
+    word = (s16)src[hi & 0x1ffff];
+    lo += add;
+    hi += dh + (lo < add);
+    // The final read, not a store, flushed the preceding two cycles.
+    sh2->sr -= 2 << 12;
   }
   sh2->r[0] = hi;
   sh2->r[rn] = lo;
@@ -3335,6 +3350,12 @@ static int match_data_group(const u16 *p, int len, const u8 *flags,
       return 0;
     *helper = sh2_scaled_words;
     *arg = (op & 0xff0) | (rt << 12) | (rk << 16) | (rd << 20) | ((n/4) << 24);
+    // The last store may be in a branch delay slot. Leave it there.
+    if (n < 32 && n+3 <= len && !memcmp(p, p+n, 3*sizeof(*p)) &&
+        !((flags[n] | flags[n+1] | flags[n+2]) & (OF_BTARGET | OF_DELAY_OP))) {
+      *arg |= 1;
+      n += 3;
+    }
   }
   for (int i = 1; i < n; i++)
     if (flags[i] & (OF_BTARGET | OF_DELAY_OP))

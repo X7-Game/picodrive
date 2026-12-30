@@ -138,16 +138,23 @@ static void data_groups(void)
 		assert(!memcmp(&ref, &got, sizeof(got)));
 	}
 
-	for (int n = 3; n <= 8; n++) {
-		u16 words[8], *p = code + 128*n;
+	/* Also stop after the last load and ADDC, without the last store. */
+	for (int tail = 0; tail <= 1; tail++)
+	for (int n = 3; n <= 8-tail; n++) {
+		int slot = n + 8*tail, len = 4*n + 3*tail;
+		u16 words[8], *p = code + 128*slot;
 		for (int i = 0; i < n; i++) {
 			memcpy(p + 4*i, step, sizeof(step));
 			memcpy(p + 64 + 4*i, step, sizeof(step));
 			if (i & 1)
 				p[64 + 4*i] = 0x38ce; /* same addend in R12 breaks the run */
 		}
-		p[4*n] = p[64 + 4*n] = 0xaffe;
-		p[4*n+1] = p[64 + 4*n+1] = 0x0009;
+		if (tail) {
+			memcpy(p + 4*n, step, 3 * sizeof(*p));
+			memcpy(p + 64 + 4*n, step, 3 * sizeof(*p));
+		}
+		p[len] = p[64 + len] = 0xaffe;
+		p[len+1] = p[64 + len+1] = 0x0009;
 		for (int i = 0; i < 128; i++) {
 			for (int alt = 0; alt < 2; alt++) {
 				memset(dst, 0xa5, sizeof(words));
@@ -157,7 +164,7 @@ static void data_groups(void)
 				msh2.r[8] = 0xffffffc0 + i;
 				msh2.r[12] = msh2.r[13] = (i & 4) ? ~0u : 0x87654321;
 				msh2.r[14] = (i >> 3) - 8;
-				run_group(pc + 256*n + alt*128, 4*n, alt ? &ref : &got);
+				run_group(pc + 256*slot + alt*128, len, alt ? &ref : &got);
 				if (!alt)
 					memcpy(words, dst, sizeof(words));
 			}

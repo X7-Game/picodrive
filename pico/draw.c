@@ -382,6 +382,33 @@ TileFlipMakerAS(TileFlipSH_AS_and, pix_sh_as_and)
   }									\
 }
 
+#if defined(__mips_dsp) && CPU_IS_LE
+// A full row of one blank, low-priority tile leaves no pixels or cache entries.
+static NOINLINE int empty_strip(const u16 *nt, int tx, int mask, int ty)
+{
+  int off = tx & mask;
+  if ((off & 1) || off+39 > mask)
+    return 0;
+  const u32 *p = (const u32 *)(nt + off);
+  unsigned code = nt[off];
+  if (code & 0x8000)
+    return 0;
+  u32 pat = code * 0x10001;
+  if (p[0] != pat || p[19] != pat)
+    return 0;
+  if (code & 0x1000)
+    ty ^= 14;
+  if (*(u32 *)(PicoMem.vram + ((code << 4) & 0x7ff0) + ty))
+    return 0;
+  for (int i = 1; i < 19; i += 3)
+    if ((p[i] ^ pat) | (p[i+1] ^ pat) | (p[i+2] ^ pat))
+      return 0;
+  return 1;
+}
+#else
+#define empty_strip(nt, tx, mask, ty) 0
+#endif
+
 #define DrawStripMaker(funcname,yshift,ymask,hpcode,drawtile,cache)	\
 void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
 {									\
@@ -399,6 +426,11 @@ void funcname(struct TileStrip *ts, int lflags, int cellskip)		\
   dx=((ts->hscroll-1)&7)+1;						\
   cells = ts->cells - cellskip;						\
   dx+=cellskip<<3;							\
+  if (cache && yshift == 4 && dx == 8 && cells == 40 &&			\
+      empty_strip(nt, tilex, ts->xmask, ty)) {				\
+    *hc = 0;								\
+    return;								\
+  }									\
 									\
 /*  int force = (plane_sh&LF_FORCE) << 13; */				\
   if (dx & 7) {								\
@@ -1701,6 +1733,16 @@ static int DrawDisplay(int sh)
   }
 
   /* - layer B low - */
+#if defined(__mips_dsp) && CPU_IS_LE
+  // Equal full planes write the same pixels in both priority passes.
+  if ((pvid->reg[2] & 0x38) == ((pvid->reg[4] & 7) << 3) &&
+      !hvwind && !pvid->debug_p && !sh && !(pvid->reg[11] & 7) &&
+      PicoMem.vsram[0] == PicoMem.vsram[1] &&
+      PicoMem.vram[(pvid->reg[13] & 0x3f) << 9] ==
+      PicoMem.vram[((pvid->reg[13] & 0x3f) << 9) + 1])
+    HighCacheB[0] = 0;
+  else
+#endif
   if (!(pvid->debug_p & PVD_KILL_B)) {
     lflags = LF_PLANE_B | (sh<<1);
     DrawLayer(lflags | LF_LINE, HighCacheB, 0, maxcells, est);

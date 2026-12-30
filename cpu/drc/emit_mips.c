@@ -1717,6 +1717,8 @@ static __inline__ void emith_sh2_fast_read(int size)
 		EMIT_RAW(MIPS_LSR_IMM(A3, T7, 16));
 		EMIT_RAW_B(da, MIPS_BNE, A3, A1);
 		EMIT_RAW(MIPS_XOR_IMM(T7, A3, 0xc0000000 >> 18));
+		// PREF load: the next cache line is still inside Pico32xMem.
+		EMIT_RAW(MIPS_OP_IMM(0x33u, 0, A0, 32));
 		EMIT_RAW(MIPS_LW(V0, A0, 0));
 		EMIT_RAW(MIPS_JR(LR));
 		EMIT_RAW(MIPS_ROR_IMM(V0, V0, 16));
@@ -1855,8 +1857,13 @@ static __inline__ void emith_sh2_fast_write(int size)
 	LABEL_AT(l_code_da);
 	EMIT_RAW(MIPS_LW(A2, CONTEXT_REG, tab[size]));
 	EMIT_RAW(MIPS_LSL_IMM(A3, A3, 2));
-	EMIT_RAW(MIPS_ADD_REG(A2, A2, A3));
-	EMIT_RAW(MIPS_LW(CR, A2, 0));
+	// Save the word used by PREF so later translated code stays aligned.
+	if (size == 2)
+		EMIT_RAW(MIPS_LWX(CR, A2, A3));
+	else {
+		EMIT_RAW(MIPS_ADD_REG(A2, A2, A3));
+		EMIT_RAW(MIPS_LW(CR, A2, 0));
+	}
 	EMIT_RAW(MIPS_JR(CR));
 	EMIT_RAW(MIPS_MOVE_REG(A2, CONTEXT_REG));
 #undef EMIT_OFFSET
