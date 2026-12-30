@@ -48,11 +48,15 @@ Arcade was nearly unchanged at 57.11 versus 57.05 pictures/s. Neither
 game drew every frame. See the [three-game comparison](tools/32x-test/d39o01.md)
 for skips, audio recoveries and save-state checks.
 
-The next three builds were tested off the handheld. After
-[d39ae3](tools/32x-test/d39ae3.md) and [d39an8](tools/32x-test/d39an8.md),
-[d39av3](tools/32x-test/d39av3.md) reduced the number of Star Wars Arcade
-steps over 15 million simulated cycles from 56 to 50 out of 192. These
-are not measured frame skips or audio recoveries on the R36SX.
+### Simulations with audio generation
+
+The next builds were tested off the handheld. After
+[d39ae3](tools/32x-test/d39ae3.md), [d39an8](tools/32x-test/d39an8.md)
+and [d39av3](tools/32x-test/d39av3.md), [d39bf1](tools/32x-test/d39bf1.md)
+batched FM writes. Compared with d39av3, steps over 15 million simulated
+cycles fell from 50 to 46 out of 192 in Star Wars Arcade and from 21 to
+20 out of 96 in After Burner. These counts are not measured frame skips
+or audio recoveries on the R36SX.
 
 ### Previous 33-game comparison
 
