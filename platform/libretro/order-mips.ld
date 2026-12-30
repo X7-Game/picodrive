@@ -177,6 +177,7 @@
   *(.text.emit_branch_linkage_code.*constprop*)
   *(.text.OP_0x4EF0 .text.OP_0x4EF0.lto_priv.*)
   *(.text.PsndClear .text.PsndClear.lto_priv.*)
+  . = MAX(., __hot + 0x30680);
   *(.text.ParseSprites .text.ParseSprites.lto_priv.*)
   *(.text.emith_set_t_cond .text.emith_set_t_cond.lto_priv.*)
   *(.text.OP_0x20B8 .text.OP_0x20B8.lto_priv.*)
@@ -196,9 +197,9 @@
   *(.text.OP_0x52C8 .text.OP_0x52C8.lto_priv.*)
   *(.text.rcache_clean .text.rcache_clean.lto_priv.*)
   *(.text.OP_0x48A7 .text.OP_0x48A7.lto_priv.*)
-  *(.text.emit_indirect_indexed_read.*constprop*)
   *(.text.emit_memhandler_write_rr.*isra*)
-  *(.text.retro_run .text.retro_run.lto_priv.*)
+  *(.text.emit_indirect_indexed_read.*constprop*)
+  . = MAX(., __hot + 0x38de0);
   *(.text.PicoRead16_vdp .text.PicoRead16_vdp.lto_priv.*)
   *(.text.sh2_read8_cs0 .text.sh2_read8_cs0.lto_priv.*)
   *(.text.OP_0x4E75 .text.OP_0x4E75.lto_priv.*)
@@ -280,7 +281,11 @@
   *(.text.OP_0x9030 .text.OP_0x9030.lto_priv.*)
   *(.text.OP_0xE1A0 .text.OP_0xE1A0.lto_priv.*)
   *(.text.ctl_write_z80reset .text.ctl_write_z80reset.lto_priv.*)
+  . = MAX(., __hot + 0x41ac0);
   *(.text.ym2612_write_local.*isra*)
+  *(.text.PsndStartFrame .text.PsndStartFrame.lto_priv.*)
+  *(.text.ym2612_drain* .text.ym2612_queue* .text.PsndFlushFM*)
+  . = MAX(., __hot + 0x423e0);
   *(.text.OP_0x50B9 .text.OP_0x50B9.lto_priv.*)
   *(.text.OP_0xB070 .text.OP_0xB070.lto_priv.*)
   *(.text.OP_0x10F0 .text.OP_0x10F0.lto_priv.*)
@@ -462,7 +467,7 @@
   *(.text.OP_0x0440 .text.OP_0x0440.lto_priv.*)
   *(.text.OP_0x1179 .text.OP_0x1179.lto_priv.*)
   *(.text.OP_0x9050 .text.OP_0x9050.lto_priv.*)
-  *(.text.PsndStartFrame .text.PsndStartFrame.lto_priv.*)
+  . = MAX(., __hot + 0x505a0);
   *(.text.OP_0x1098 .text.OP_0x1098.lto_priv.*)
   *(.text.OP_0xC000 .text.OP_0xC000.lto_priv.*)
   *(.text.OP_0x13D8 .text.OP_0x13D8.lto_priv.*)
@@ -1090,6 +1095,7 @@
   *(.bss.sndBuffer .bss.sndBuffer.lto_priv.*)
   *(.bss.PsndBuffer .bss.PsndBuffer.lto_priv.*)
   *(.bss.JumpData .bss.JumpData.lto_priv.*)
+  *(.bss.fm_writes* .bss.fm_queue_enabled* .bss.fm_count*)
   . = ALIGN(0x8000);
   *(.bss.tcache_default .bss.tcache_default.lto_priv.*)
   . = ALIGN(0x8000);

@@ -270,6 +270,9 @@ void PsndRerate(int preserve_state)
 
 PICO_INTERNAL void PsndStartFrame(void)
 {
+  ym2612_queue(PicoIn.AHW == PAHW_32X && PicoIn.sndOut &&
+      (PicoIn.opt & POPT_EN_FM) && PsndFMUpdate == YM2612UpdateONE);
+
   // compensate for float part of Pico.snd.len
   Pico.snd.len_use = Pico.snd.len;
   Pico.snd.len_e_cnt += Pico.snd.len_e_add;
@@ -462,8 +465,12 @@ PICO_INTERNAL void PsndSkipFM(int cyc_to)
 }
 
 // render the FM sound up to the last write
+#ifdef YM2612_QUEUE
+NOINLINE
+#endif
 PICO_INTERNAL void PsndFlushFM(void)
 {
+  ym2612_queue(0);
   if (fm_skip.active) {
     fm_skip.active = 0;
     PsndFMTo(fm_skip.pos);
@@ -686,6 +693,7 @@ PICO_INTERNAL void PsndGetSamples(int y)
 {
   static int curr_pos = 0;
 
+  ym2612_queue(0);
   curr_pos  = PsndRender(0, Pico.snd.len_use);
 
   if (PicoIn.writeSound && PicoIn.sndOut)

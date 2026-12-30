@@ -1505,6 +1505,52 @@ void ym2612_sync_timers(int z80_cycles, int mode_old, int mode_new)
     elprintf(EL_YMTIMER, "timer b upd to %i @ %i", Pico.t.timer_b_next_oflow>>8, z80_cycles);
 }
 
+static int ym2612_apply(int cycles, int addr, u32 a, u32 d)
+{
+  if (YM2612WriteNoSync(addr, d & 0xff)) {
+    PsndSkipFM(cycles);
+    return 0;
+  }
+  PsndDoFM(cycles);
+  return YM2612Write_(a, d);
+}
+
+#ifdef YM2612_QUEUE
+// Keep the FM renderer hot without changing the time or order of the writes.
+// Busy, timer, DAC and register readback stay on the CPU side.
+static int fm_queue_enabled;
+static unsigned fm_count;
+static struct fm_write {
+  int cycles;
+  u16 addr;
+  u8 port, data;
+} fm_writes[64];
+
+static void NOINLINE ym2612_drain(void)
+{
+  unsigned i;
+  // The CPU may already have selected an address for its next write.
+  int addr = ym2612.OPN.ST.address, a1 = ym2612.addr_A1;
+
+  for (i = 0; i < fm_count; i++) {
+    const struct fm_write *w = &fm_writes[i];
+    ym2612.OPN.ST.address = w->addr & 0xff;
+    ym2612.addr_A1 = w->addr >> 8;
+    ym2612_apply(w->cycles, w->addr, w->port, w->data);
+  }
+  ym2612.OPN.ST.address = addr;
+  ym2612.addr_A1 = a1;
+  fm_count = 0;
+}
+
+PICO_INTERNAL void NOINLINE ym2612_queue(int enable)
+{
+  if (fm_count)
+    ym2612_drain();
+  fm_queue_enabled = enable;
+}
+#endif
+
 // ym2612 DAC and timer I/O handlers for z80
 static int ym2612_write_local(u32 a, u32 d, int is_from_z80)
 {
@@ -1605,12 +1651,18 @@ static int ym2612_write_local(u32 a, u32 d, int is_from_z80)
   if (PicoIn.opt & POPT_EXT_FM)
     return YM2612Write_940(a, d, get_scanline(is_from_z80));
 #endif
-  if (YM2612WriteNoSync(addr, d & 0xff)) {
-    PsndSkipFM(cycles);
-    return 0;
+#ifdef YM2612_QUEUE
+  if (fm_queue_enabled) {
+    // Mode changes affect both the timers and synthesis right now.
+    if (fm_count == ARRAY_SIZE(fm_writes) || addr == 0x27)
+      ym2612_drain();
+    if (addr != 0x27) {
+      fm_writes[fm_count++] = (struct fm_write){ cycles, addr, a, d };
+      return 0;
+    }
   }
-  PsndDoFM(cycles);
-  return YM2612Write_(a, d);
+#endif
+  return ym2612_apply(cycles, addr, a, d);
 }
 
 
