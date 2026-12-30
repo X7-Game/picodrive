@@ -48,6 +48,10 @@ Arcade was nearly unchanged at 57.11 versus 57.05 pictures/s. Neither
 game drew every frame. See the [three-game comparison](tools/32x-test/d39o01.md)
 for skips, audio recoveries and save-state checks.
 
+The [next build, d39ae3](tools/32x-test/d39ae3.md), was tested off the
+handheld. It took fewer simulated cycles in Star Wars Arcade, but we
+haven't measured its frame skips or audio recoveries on the R36SX.
+
 ### Previous 33-game comparison
 
 We retested p3x001 alongside `e74c6d1e` (d39i04) with automatic frame
